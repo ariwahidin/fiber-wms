@@ -801,8 +801,10 @@ func (c *OutboundController) validateEcommerceSKUs(tx *gorm.DB, rows []Ecommerce
 
 func getCellAsDateStrict(row []string, index int) (string, error) {
 	cellValue := strings.TrimSpace(getCell(row, index))
+
+	// Empty date is allowed (NULL)
 	if cellValue == "" {
-		return "", fmt.Errorf("date value is empty")
+		return "", nil
 	}
 
 	// 1. Excel serial date
@@ -834,3 +836,39 @@ func getCellAsDateStrict(row []string, index int) (string, error) {
 
 	return "", fmt.Errorf("invalid date format: %s", cellValue)
 }
+
+// func getCellAsDateStrict(row []string, index int) (string, error) {
+// 	cellValue := strings.TrimSpace(getCell(row, index))
+// 	if cellValue == "" {
+// 		return "", fmt.Errorf("date value is empty")
+// 	}
+
+// 	// 1. Excel serial date
+// 	if days, err := strconv.ParseFloat(cellValue, 64); err == nil {
+// 		excelEpoch := time.Date(1899, 12, 30, 0, 0, 0, 0, time.UTC)
+// 		date := excelEpoch.Add(time.Duration(days * 24 * float64(time.Hour)))
+// 		return date.Format("2006-01-02"), nil
+// 	}
+
+// 	// 2. String date formats
+// 	dateFormats := []string{
+// 		"2006-01-02",
+// 		"02/01/2006",
+// 		"01/02/2006",
+// 		"2/1/2006",
+// 		"1/2/2006",
+// 		"2006/01/02",
+// 		"02-01-2006",
+// 		"01-02-2006",
+// 		"2-Jan-06",
+// 		"2-January-2006",
+// 	}
+
+// 	for _, format := range dateFormats {
+// 		if t, err := time.Parse(format, cellValue); err == nil {
+// 			return t.Format("2006-01-02"), nil
+// 		}
+// 	}
+
+// 	return "", fmt.Errorf("invalid date format: %s", cellValue)
+// }
