@@ -3583,6 +3583,7 @@ func (c *OutboundController) CreateOutboundFromExcelFile(ctx *fiber.Ctx) error {
 		DelivAddress:    customerTo.CustAddr1,
 		DelivCity:       customerTo.CustCity,
 		Driver:          headerInfo.Driver,
+		OrderType:       "B2B - Normal",
 		// QtyKoli:         headerInfo.QtyKoli,
 		// QtyKoliSeal:     headerInfo.QtyKoliSeal,
 		TruckSize: headerInfo.TruckSize,
