@@ -807,7 +807,8 @@ func (h *ShippingController) GetSuratJalanDetail(c *fiber.Ctx) error {
 	}
 	type row struct {
 		models.SuratJalanDetail
-		Packages []models.OutboundBarcode `json:"packages"`
+		QtyKoliPerDO int64                    `json:"qty_koli_per_do"`
+		Packages     []models.OutboundBarcode `json:"packages"`
 	}
 	rows := make([]row, 0, len(details))
 	for _, d := range details {
@@ -827,7 +828,12 @@ func (h *ShippingController) GetSuratJalanDetail(c *fiber.Ctx) error {
 				return sjError(c, 500, "Failed to load package rows", err)
 			}
 		}
-		rows = append(rows, row{SuratJalanDetail: d, Packages: pkgs})
+
+		var orderDetail models.OrderDetail
+		if err := h.DB.Where("id = ?", d.OrderDetailID).First(&orderDetail).Error; err != nil {
+			return sjError(c, 500, "Failed to load SPK DO summary", err)
+		}
+		rows = append(rows, row{SuratJalanDetail: d, QtyKoliPerDO: int64(orderDetail.QtyKoli), Packages: pkgs})
 	}
 	return c.JSON(fiber.Map{"success": true, "data": fiber.Map{"header": header, "items": rows}})
 }
