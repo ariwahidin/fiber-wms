@@ -15,7 +15,11 @@ func SetupMasterCartonRoutes(app *fiber.App) {
 	api.Use(database.InjectDBMiddleware(masterCartonController))
 	api.Post("/", masterCartonController.Create)
 	api.Get("/", masterCartonController.GetAll)
+	// Excel routes sebelum parameter :id
+	api.Get("/template-excel", masterCartonController.DownloadTemplate)
+	api.Post("/upload-excel", masterCartonController.UploadExcel)
 	api.Get("/:id", masterCartonController.GetByID)
 	api.Put("/:id", masterCartonController.Update)
 	api.Delete("/:id", masterCartonController.Delete)
+
 }

@@ -38,6 +38,7 @@ func SetupInboundRoutes(app *fiber.App) {
 
 	api.Post("/upload-excel", inboundController.CreateInboundFromExcelFile)
 	api.Post("/upload-furuno-excel", inboundController.CreateInboundFromFurunoExcelFile)
+	api.Post("/upload-transfer-excel", inboundController.CreateInboundFromTransferExcelFile)
 	api.Post("/", inboundController.CreateInbound)
 	api.Get("/", inboundController.GetAllListInbound)
 	api.Get("/filter", inboundController.GetInboundListFilter)

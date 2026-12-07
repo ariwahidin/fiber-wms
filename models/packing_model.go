@@ -52,7 +52,9 @@ type MasterCarton struct {
 	TareWeight float64 `gorm:"type:decimal(10,2);default:0" json:"tare_weight"` // Empty carton weight
 
 	// Volume in cubic cm (can be auto-calculated)
-	Volume float64 `gorm:"type:decimal(10,2)" json:"volume"`
+	// Volume float64 `gorm:"type:decimal(10,2)" json:"volume"`
+	// Volume in cubic mm (can be auto-calculated)
+	Volume float64 `gorm:"type:decimal(18,2)" json:"volume"`
 
 	// Status & Availability
 	IsActive  bool `gorm:"default:true;index" json:"is_active"`
