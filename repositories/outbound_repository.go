@@ -675,7 +675,8 @@ func (r *OutboundRepository) GetOutboundItemByID(outbound_id int) ([]OutboundIte
 			odp.barcode,
 			odp.uom,
 			odp.qty_req,
-			ROUND(odp.qty_scan / oc.conversion_rate, 3) AS qty_scan,
+			odp.qty_scan,
+			-- ROUND(odp.qty_scan / oc.conversion_rate, 3) AS qty_scan,
 			odp.status,
 			odp.outbound_no
 			from odp
