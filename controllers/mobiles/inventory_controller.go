@@ -175,6 +175,7 @@ func (c *MobileInventoryController) ConfirmTransferByLocationAndBarcode(ctx *fib
 		FromPallet    string `json:"from_pallet"` // sudah ada
 		ToLocation    string `json:"to_location"`
 		ToPallet      string `json:"to_pallet"` // ← BARU
+		ProdDate      string `json:"prod_date"` // optional: YYYY-MM-DD
 		ListInventory []struct {
 			ID       int    `json:"id"`
 			Location string `json:"location"`
@@ -184,6 +185,13 @@ func (c *MobileInventoryController) ConfirmTransferByLocationAndBarcode(ctx *fib
 
 	if err := ctx.BodyParser(&input); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	// prod_date bersifat opsional. Jika diisi, format harus YYYY-MM-DD.
+	if input.ProdDate != "" {
+		if _, err := time.Parse("2006-01-02", input.ProdDate); err != nil {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid prod_date format; expected YYYY-MM-DD"})
+		}
 	}
 
 	fmt.Println("Input : ", input)
@@ -363,8 +371,7 @@ func (c *MobileInventoryController) ConfirmTransferByLocationAndBarcode(ctx *fib
 		newInventory.ItemCode = inventory.ItemCode
 		newInventory.Barcode = inventory.Barcode
 		newInventory.WhsCode = inventory.WhsCode
-		newInventory.Pallet = assignedPallet // ← pakai hasil resolve
-		// newInventory.Location = input.ToLocation
+		newInventory.Pallet = assignedPallet
 		newInventory.Location = location.LocationCode
 		newInventory.QaStatus = inventory.QaStatus
 		newInventory.QtyOrigin = inventory.QtyAvailable
@@ -376,6 +383,9 @@ func (c *MobileInventoryController) ConfirmTransferByLocationAndBarcode(ctx *fib
 		newInventory.RecDate = inventory.RecDate
 		newInventory.ExpDate = inventory.ExpDate
 		newInventory.ProdDate = inventory.ProdDate
+		if input.ProdDate != "" {
+			newInventory.ProdDate = input.ProdDate
+		}
 		newInventory.LotNumber = inventory.LotNumber
 		newInventory.InventoryNumber = inventory.InventoryNumber
 		newInventory.CaseNumber = inventory.CaseNumber
@@ -405,15 +415,16 @@ func (c *MobileInventoryController) ConfirmTransferByLocationAndBarcode(ctx *fib
 			FromWhsCode:        inventory.WhsCode,
 			ToWhsCode:          newInventory.WhsCode,
 			FromLocation:       inventory.Location,
-			// ToLocation:         input.ToLocation,
-			ToLocation:   location.LocationCode,
-			OldQaStatus:  inventory.QaStatus,
-			NewQaStatus:  newInventory.QaStatus,
-			FromDivision: inventory.DivisionCode,
-			ToDivision:   newInventory.DivisionCode,
-			FromPallet:   inv.Pallet,     // ← BARU
-			ToPallet:     assignedPallet, // ← BARU
-			Reason:       "TRANSFER USING SCANNER",
+			ToLocation:         location.LocationCode,
+			OldQaStatus:        inventory.QaStatus,
+			NewQaStatus:        newInventory.QaStatus,
+			FromDivision:       inventory.DivisionCode,
+			ToDivision:         newInventory.DivisionCode,
+			FromPallet:         inv.Pallet,
+			ToPallet:           assignedPallet,
+			FromProdDate:       inventory.ProdDate,
+			ToProdDate:         newInventory.ProdDate,
+			Reason:             "TRANSFER USING SCANNER",
 
 			CreatedBy: int(ctx.Locals("userID").(float64)),
 			CreatedAt: time.Now(),
@@ -460,17 +471,18 @@ func (c *MobileInventoryController) ConfirmTransferByLocationAndBarcode(ctx *fib
 			FromWhsCode:        oldInventory.WhsCode,
 			ToWhsCode:          newInventory.WhsCode,
 			FromLocation:       inventory.Location,
-			// ToLocation:         input.ToLocation,
-			ToLocation:   location.LocationCode,
-			OldQaStatus:  oldInventory.QaStatus,
-			NewQaStatus:  newInventory.QaStatus,
-			FromDivision: inventory.DivisionCode,
-			ToDivision:   newInventory.DivisionCode,
-			FromPallet:   inv.Pallet,     // ← BARU
-			ToPallet:     assignedPallet, // ← BARU
-			Reason:       "TRANSFER USING SCANNER",
-			CreatedBy:    int(ctx.Locals("userID").(float64)),
-			CreatedAt:    time.Now(),
+			ToLocation:         location.LocationCode,
+			OldQaStatus:        oldInventory.QaStatus,
+			NewQaStatus:        newInventory.QaStatus,
+			FromDivision:       inventory.DivisionCode,
+			ToDivision:         newInventory.DivisionCode,
+			FromPallet:         inv.Pallet,
+			ToPallet:           assignedPallet,
+			FromProdDate:       inventory.ProdDate,
+			ToProdDate:         newInventory.ProdDate,
+			Reason:             "TRANSFER USING SCANNER",
+			CreatedBy:          int(ctx.Locals("userID").(float64)),
+			CreatedAt:          time.Now(),
 		}
 
 		if err := tx.Create(&sourceMovement).Error; err != nil {
@@ -497,6 +509,7 @@ func (c *MobileInventoryController) ConfirmTransferByInventoryID(ctx *fiber.Ctx)
 		FromLocation string  `json:"from_location"`
 		ToLocation   string  `json:"to_location"`
 		ToPallet     string  `json:"to_pallet"` // ← BARU
+		ProdDate     string  `json:"prod_date"` // optional: YYYY-MM-DD
 		InventoryID  int     `json:"inventory_id"`
 		QtyTransfer  float64 `json:"qty_transfer"`
 		EanTransfer  string  `json:"ean_transfer"`
@@ -505,6 +518,13 @@ func (c *MobileInventoryController) ConfirmTransferByInventoryID(ctx *fiber.Ctx)
 
 	if err := ctx.BodyParser(&input); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	// prod_date bersifat opsional. Jika diisi, format harus YYYY-MM-DD.
+	if input.ProdDate != "" {
+		if _, err := time.Parse("2006-01-02", input.ProdDate); err != nil {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid prod_date format; expected YYYY-MM-DD"})
+		}
 	}
 
 	// Validasi existing tetap, to_pallet opsional jadi tidak masuk validasi required
@@ -640,6 +660,9 @@ func (c *MobileInventoryController) ConfirmTransferByInventoryID(ctx *fiber.Ctx)
 	newInventory.RecDate = inventory.RecDate
 	newInventory.ExpDate = inventory.ExpDate
 	newInventory.ProdDate = inventory.ProdDate
+	if input.ProdDate != "" {
+		newInventory.ProdDate = input.ProdDate
+	}
 	newInventory.LotNumber = inventory.LotNumber
 	newInventory.InventoryNumber = inventory.InventoryNumber
 	newInventory.CaseNumber = inventory.CaseNumber
@@ -647,16 +670,6 @@ func (c *MobileInventoryController) ConfirmTransferByInventoryID(ctx *fiber.Ctx)
 	newInventory.SerialNumber = inventory.SerialNumber
 	newInventory.CreatedAt = time.Now()
 	newInventory.CreatedBy = int(ctx.Locals("userID").(float64))
-
-	// if isSplit {
-	// 	newPallet, err := invetoryRepo.GeneratePalletID()
-	// 	if err != nil {
-	// 		tx.Rollback()
-	// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-	// 	}
-
-	// 	newInventory.Pallet = newPallet
-	// }
 
 	// Ganti logic isSplit untuk pallet assignment
 	if input.ToPallet != "" {
@@ -698,8 +711,10 @@ func (c *MobileInventoryController) ConfirmTransferByInventoryID(ctx *fiber.Ctx)
 		NewQaStatus:        newInventory.QaStatus,
 		FromDivision:       inventory.DivisionCode,
 		ToDivision:         newInventory.DivisionCode,
-		FromPallet:         inventory.Pallet,    // ← BARU
-		ToPallet:           newInventory.Pallet, // ← BARU
+		FromPallet:         inventory.Pallet,
+		ToPallet:           newInventory.Pallet,
+		FromProdDate:       inventory.ProdDate,
+		ToProdDate:         newInventory.ProdDate,
 		Reason:             "TRANSFER USING SCANNER",
 		CreatedBy:          int(ctx.Locals("userID").(float64)),
 		CreatedAt:          time.Now(),
@@ -746,17 +761,18 @@ func (c *MobileInventoryController) ConfirmTransferByInventoryID(ctx *fiber.Ctx)
 		FromWhsCode:        oldInventory.WhsCode,
 		ToWhsCode:          newInventory.WhsCode,
 		FromLocation:       input.FromLocation,
-		// ToLocation:         input.ToLocation,
-		ToLocation:   location.LocationCode,
-		OldQaStatus:  oldInventory.QaStatus,
-		NewQaStatus:  newInventory.QaStatus,
-		FromDivision: inventory.DivisionCode,
-		ToDivision:   newInventory.DivisionCode,
-		FromPallet:   inventory.Pallet,    // ← BARU
-		ToPallet:     newInventory.Pallet, // ← BARU
-		Reason:       "TRANSFER USING SCANNER",
-		CreatedBy:    int(ctx.Locals("userID").(float64)),
-		CreatedAt:    time.Now(),
+		ToLocation:         location.LocationCode,
+		OldQaStatus:        oldInventory.QaStatus,
+		NewQaStatus:        newInventory.QaStatus,
+		FromDivision:       inventory.DivisionCode,
+		ToDivision:         newInventory.DivisionCode,
+		FromPallet:         inventory.Pallet,
+		ToPallet:           newInventory.Pallet,
+		FromProdDate:       inventory.ProdDate,
+		ToProdDate:         newInventory.ProdDate,
+		Reason:             "TRANSFER USING SCANNER",
+		CreatedBy:          int(ctx.Locals("userID").(float64)),
+		CreatedAt:          time.Now(),
 	}
 
 	if err := tx.Create(&sourceMovement).Error; err != nil {
@@ -773,6 +789,612 @@ func (c *MobileInventoryController) ConfirmTransferByInventoryID(ctx *fiber.Ctx)
 
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"success": true, "message": "Transfer successful"})
 }
+
+// func (c *MobileInventoryController) ConfirmTransferByLocationAndBarcode(ctx *fiber.Ctx) error {
+
+// 	var input struct {
+// 		FromLocation  string `json:"from_location"`
+// 		FromPallet    string `json:"from_pallet"` // sudah ada
+// 		ToLocation    string `json:"to_location"`
+// 		ToPallet      string `json:"to_pallet"` // ← BARU
+// 		ListInventory []struct {
+// 			ID       int    `json:"id"`
+// 			Location string `json:"location"`
+// 			Pallet   string `json:"pallet"`
+// 		} `json:"list_inventory"`
+// 	}
+
+// 	if err := ctx.BodyParser(&input); err != nil {
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	fmt.Println("Input : ", input)
+
+// 	movementID := uuid.NewString()
+
+// 	if input.ToLocation == "" {
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "To Location is required"})
+// 	}
+
+// 	if len(input.ListInventory) == 0 {
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "List Inventory is required"})
+// 	}
+
+// 	// check ToLocation is registered
+// 	var location models.Location
+// 	if err := c.DB.Where("location_code = ?", input.ToLocation).First(&location).Error; err != nil {
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "To Location is not registered"})
+// 	}
+
+// 	// start db transaction
+// 	tx := c.DB.Begin()
+// 	if tx.Error != nil {
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": tx.Error.Error()})
+// 	}
+
+// 	defer func() {
+// 		if r := recover(); r != nil {
+// 			tx.Rollback()
+// 		}
+// 	}()
+
+// 	// ── Pre-fetch: hitung total item per pallet di DB ─────────────────────────
+// 	// Kumpulkan distinct pallet dari input
+// 	palletSet := map[string]bool{}
+// 	for _, inv := range input.ListInventory {
+// 		if inv.Pallet != "" {
+// 			palletSet[inv.Pallet] = true
+// 		}
+// 	}
+// 	palletIDs := make([]string, 0, len(palletSet))
+// 	for p := range palletSet {
+// 		palletIDs = append(palletIDs, p)
+// 	}
+
+// 	// Hitung total qty_available > 0 per pallet di DB (semua item, bukan hanya yang di-transfer)
+// 	type palletCount struct {
+// 		Pallet string
+// 		Total  int
+// 	}
+// 	var palletCounts []palletCount
+// 	if err := tx.Model(&models.Inventory{}).
+// 		Select("pallet, COUNT(*) as total").
+// 		Where("pallet IN ? AND qty_available > 0", palletIDs).
+// 		Group("pallet").
+// 		Scan(&palletCounts).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	// Map: pallet → total item di DB
+// 	dbPalletTotal := map[string]int{}
+// 	for _, pc := range palletCounts {
+// 		dbPalletTotal[pc.Pallet] = pc.Total
+// 	}
+
+// 	// Hitung berapa item per pallet yang ada di input (yang akan di-transfer)
+// 	inputPalletCount := map[string]int{}
+// 	for _, inv := range input.ListInventory {
+// 		inputPalletCount[inv.Pallet]++
+// 	}
+
+// 	// Cache pallet baru per pallet lama (supaya semua item dari pallet yang sama
+// 	// dapat pallet baru yang sama, bukan generate baru tiap item)
+// 	inventoryRepo := repositories.NewInventoryRepository(tx)
+// 	newPalletCache := map[string]string{}
+
+// 	resolveNewPallet := func(oldPallet string) (string, error) {
+// 		// Jika user memilih pallet tujuan → pakai langsung
+// 		if input.ToPallet != "" {
+// 			return input.ToPallet, nil
+// 		}
+// 		// behavior existing
+// 		isSplit := inputPalletCount[oldPallet] < dbPalletTotal[oldPallet]
+// 		if !isSplit {
+// 			return oldPallet, nil
+// 		}
+// 		if cached, ok := newPalletCache[oldPallet]; ok {
+// 			return cached, nil
+// 		}
+// 		newPallet, err := inventoryRepo.GeneratePalletID()
+// 		if err != nil {
+// 			return "", err
+// 		}
+// 		newPalletCache[oldPallet] = newPallet
+// 		return newPallet, nil
+// 	}
+
+// 	// resolveNewPallet := func(oldPallet string) (string, error) {
+// 	// 	// Cek apakah pallet ini perlu di-split
+// 	// 	isSplit := inputPalletCount[oldPallet] < dbPalletTotal[oldPallet]
+// 	// 	if !isSplit {
+// 	// 		// Semua item pallet ini ikut transfer → pakai pallet lama
+// 	// 		return oldPallet, nil
+// 	// 	}
+// 	// 	// Perlu split → cek cache dulu
+// 	// 	if cached, ok := newPalletCache[oldPallet]; ok {
+// 	// 		return cached, nil
+// 	// 	}
+// 	// 	// Generate pallet baru
+// 	// 	newPallet, err := inventoryRepo.GeneratePalletID()
+// 	// 	if err != nil {
+// 	// 		return "", err
+// 	// 	}
+// 	// 	newPalletCache[oldPallet] = newPallet
+// 	// 	return newPallet, nil
+// 	// }
+// 	// ─────────────────────────────────────────────────────────────────────────
+
+// 	for _, inv := range input.ListInventory {
+
+// 		var inventory models.Inventory
+// 		if err := tx.Where("id = ? AND location = ? AND qty_available > 0", inv.ID, inv.Location).First(&inventory).Error; err != nil {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Inventory not found or not available"})
+// 		}
+
+// 		var inventoryPolicy models.InventoryPolicy
+// 		if err := tx.Where("owner_code = ?", inventory.OwnerCode).First(&inventoryPolicy).Error; err != nil {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to fetch inventory policy: " + err.Error()})
+// 		}
+// 		if inventoryPolicy.PickingExcludeLocationsUnderCycleCount {
+
+// 			// --- Check cycle count ---
+// 			locationRepo := repositories.NewLocationRepository(tx)
+// 			underCount, err := locationRepo.IsLocationUnderCycleCount(inventory.WhsCode, input.ToLocation)
+// 			if err != nil {
+// 				tx.Rollback()
+// 				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+// 					"error": "Failed to check cycle count status: " + err.Error(),
+// 				})
+// 			}
+// 			if underCount {
+// 				tx.Rollback()
+// 				return ctx.Status(fiber.StatusLocked).JSON(fiber.Map{
+// 					"error": "Location " + input.ToLocation + " is currently under cycle count, transfer is not allowed",
+// 				})
+// 			}
+
+// 		}
+
+// 		if inventory.Location == input.ToLocation {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "From Location : " + inventory.Location + " and To Location : " + input.ToLocation + " cannot be the same"})
+// 		}
+
+// 		if inventory.QtyAvailable <= 0 {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Inventory not found or not available"})
+// 		}
+
+// 		// Resolve pallet untuk inventory ini (split atau tetap)
+// 		assignedPallet, err := resolveNewPallet(inv.Pallet)
+// 		if err != nil {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 		}
+
+// 		var newInventory models.Inventory
+// 		newInventory.OwnerCode = inventory.OwnerCode
+// 		newInventory.DivisionCode = inventory.DivisionCode
+// 		newInventory.Uom = inventory.Uom
+// 		newInventory.InboundID = inventory.InboundID
+// 		newInventory.InboundDetailId = inventory.InboundDetailId
+// 		newInventory.ItemId = inventory.ItemId
+// 		newInventory.ItemCode = inventory.ItemCode
+// 		newInventory.Barcode = inventory.Barcode
+// 		newInventory.WhsCode = inventory.WhsCode
+// 		newInventory.Pallet = assignedPallet // ← pakai hasil resolve
+// 		// newInventory.Location = input.ToLocation
+// 		newInventory.Location = location.LocationCode
+// 		newInventory.QaStatus = inventory.QaStatus
+// 		newInventory.QtyOrigin = inventory.QtyAvailable
+// 		newInventory.QtyOnhand = inventory.QtyAvailable
+// 		newInventory.QtyAvailable = inventory.QtyAvailable
+// 		newInventory.Trans = "TRANSFER"
+// 		newInventory.IsTransfer = true
+// 		newInventory.TransferFrom = inventory.ID
+// 		newInventory.RecDate = inventory.RecDate
+// 		newInventory.ExpDate = inventory.ExpDate
+// 		newInventory.ProdDate = inventory.ProdDate
+// 		newInventory.LotNumber = inventory.LotNumber
+// 		newInventory.InventoryNumber = inventory.InventoryNumber
+// 		newInventory.CaseNumber = inventory.CaseNumber
+// 		newInventory.CartonNumber = inventory.CartonNumber
+// 		newInventory.SerialNumber = inventory.SerialNumber
+// 		newInventory.CreatedAt = time.Now()
+// 		newInventory.CreatedBy = int(ctx.Locals("userID").(float64))
+
+// 		if err := tx.Create(&newInventory).Error; err != nil {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 		}
+
+// 		// Record destination inventory movement
+// 		destMovement := models.InventoryMovement{
+// 			MovementID:         movementID,
+// 			InventoryID:        newInventory.ID,
+// 			RefType:            "TRANSFER",
+// 			RefID:              inventory.ID,
+// 			ItemID:             newInventory.ItemId,
+// 			ItemCode:           newInventory.ItemCode,
+// 			QtyOnhandChange:    newInventory.QtyAvailable,
+// 			QtyAvailableChange: newInventory.QtyAvailable,
+// 			QtyAllocatedChange: 0,
+// 			QtySuspendChange:   0,
+// 			QtyShippedChange:   0,
+// 			FromWhsCode:        inventory.WhsCode,
+// 			ToWhsCode:          newInventory.WhsCode,
+// 			FromLocation:       inventory.Location,
+// 			// ToLocation:         input.ToLocation,
+// 			ToLocation:   location.LocationCode,
+// 			OldQaStatus:  inventory.QaStatus,
+// 			NewQaStatus:  newInventory.QaStatus,
+// 			FromDivision: inventory.DivisionCode,
+// 			ToDivision:   newInventory.DivisionCode,
+// 			FromPallet:   inv.Pallet,     // ← BARU
+// 			ToPallet:     assignedPallet, // ← BARU
+// 			Reason:       "TRANSFER USING SCANNER",
+
+// 			CreatedBy: int(ctx.Locals("userID").(float64)),
+// 			CreatedAt: time.Now(),
+// 		}
+
+// 		if err := tx.Create(&destMovement).Error; err != nil {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+// 				"success": false,
+// 				"error":   err.Error(),
+// 			})
+// 		}
+
+// 		var oldInventory models.Inventory
+// 		if err := tx.Where("id = ?", inv.ID).First(&oldInventory).Error; err != nil {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 		}
+
+// 		oldInventory.QtyOrigin = oldInventory.QtyOrigin - inventory.QtyAvailable
+// 		oldInventory.QtyOnhand = oldInventory.QtyOnhand - inventory.QtyAvailable
+// 		oldInventory.QtyAvailable = oldInventory.QtyAvailable - inventory.QtyAvailable
+// 		oldInventory.UpdatedAt = time.Now()
+// 		oldInventory.UpdatedBy = int(ctx.Locals("userID").(float64))
+
+// 		if err := tx.Select("qty_origin", "qty_onhand", "qty_available", "updated_at", "updated_by").Updates(&oldInventory).Error; err != nil {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 		}
+
+// 		// Record source inventory movement
+// 		sourceMovement := models.InventoryMovement{
+// 			MovementID:         movementID,
+// 			InventoryID:        oldInventory.ID,
+// 			RefType:            "TRANSFER",
+// 			RefID:              newInventory.ID,
+// 			ItemID:             oldInventory.ItemId,
+// 			ItemCode:           oldInventory.ItemCode,
+// 			QtyOnhandChange:    -inventory.QtyAvailable,
+// 			QtyAvailableChange: -inventory.QtyAvailable,
+// 			QtyAllocatedChange: 0,
+// 			QtySuspendChange:   0,
+// 			QtyShippedChange:   0,
+// 			FromWhsCode:        oldInventory.WhsCode,
+// 			ToWhsCode:          newInventory.WhsCode,
+// 			FromLocation:       inventory.Location,
+// 			// ToLocation:         input.ToLocation,
+// 			ToLocation:   location.LocationCode,
+// 			OldQaStatus:  oldInventory.QaStatus,
+// 			NewQaStatus:  newInventory.QaStatus,
+// 			FromDivision: inventory.DivisionCode,
+// 			ToDivision:   newInventory.DivisionCode,
+// 			FromPallet:   inv.Pallet,     // ← BARU
+// 			ToPallet:     assignedPallet, // ← BARU
+// 			Reason:       "TRANSFER USING SCANNER",
+// 			CreatedBy:    int(ctx.Locals("userID").(float64)),
+// 			CreatedAt:    time.Now(),
+// 		}
+
+// 		if err := tx.Create(&sourceMovement).Error; err != nil {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+// 				"success": false,
+// 				"error":   "Failed to record source movement",
+// 			})
+// 		}
+// 	}
+
+// 	if err := tx.Commit().Error; err != nil {
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"success": true, "message": "Confirm transfer successfully"})
+// }
+
+// func (c *MobileInventoryController) ConfirmTransferByInventoryID(ctx *fiber.Ctx) error {
+// 	movementID := uuid.NewString()
+
+// 	var input struct {
+// 		FromPallet   string  `json:"from_pallet"`
+// 		FromLocation string  `json:"from_location"`
+// 		ToLocation   string  `json:"to_location"`
+// 		ToPallet     string  `json:"to_pallet"` // ← BARU
+// 		InventoryID  int     `json:"inventory_id"`
+// 		QtyTransfer  float64 `json:"qty_transfer"`
+// 		EanTransfer  string  `json:"ean_transfer"`
+// 		UomTransfer  string  `json:"uom_transfer"`
+// 	}
+
+// 	if err := ctx.BodyParser(&input); err != nil {
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	// Validasi existing tetap, to_pallet opsional jadi tidak masuk validasi required
+// 	if input.FromPallet == "" || input.FromLocation == "" || input.ToLocation == "" || input.InventoryID == 0 || input.QtyTransfer == 0 {
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "From Pallet, From Location, To Location, Inventory ID and Qty Transfer are required"})
+// 	}
+
+// 	if input.FromLocation == input.ToLocation {
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "From Location and To Location cannot be the same"})
+// 	}
+
+// 	inventoryID := input.InventoryID
+
+// 	if input.FromPallet == "" || input.FromLocation == "" || input.ToLocation == "" || inventoryID == 0 || input.QtyTransfer == 0 {
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "From Pallet, From Location, To Location, Inventory ID and Qty Transfer are required"})
+// 	}
+
+// 	// start db transaction
+// 	tx := c.DB.Begin()
+// 	if tx.Error != nil {
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": tx.Error.Error()})
+// 	}
+
+// 	defer func() {
+// 		if r := recover(); r != nil {
+// 			tx.Rollback()
+// 		}
+// 	}()
+
+// 	invetoryRepo := repositories.NewInventoryRepository(tx)
+// 	isSplit := false
+
+// 	var uomConversion models.UomConversion
+// 	if err := tx.Where("ean = ?", input.EanTransfer).First(&uomConversion).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	var product models.Product
+// 	if err := tx.Where("item_code = ?", uomConversion.ItemCode).First(&product).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	uomRepo := repositories.NewUomRepository(tx)
+// 	qtyTransferConverted, errqtc := uomRepo.ConversionQty(uomConversion.ItemCode, input.QtyTransfer, input.UomTransfer)
+// 	if errqtc != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": errqtc.Error()})
+// 	}
+
+// 	input.QtyTransfer = qtyTransferConverted.QtyConverted
+
+// 	// validate to location already exists on master locations
+// 	var toLocation models.Location
+// 	if err := tx.Where("location_code = ?", input.ToLocation).First(&toLocation).Error; err != nil {
+// 		if errors.Is(err, gorm.ErrRecordNotFound) {
+// 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "To Location is not registered"})
+// 		}
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	var inventoryPolicy models.InventoryPolicy
+// 	if err := tx.Where("owner_code = ?", product.OwnerCode).First(&inventoryPolicy).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to fetch inventory policy: " + err.Error()})
+// 	}
+// 	if inventoryPolicy.PickingExcludeLocationsUnderCycleCount {
+
+// 		// --- Check cycle count ---
+// 		locationRepo := repositories.NewLocationRepository(tx)
+// 		underCount, err := locationRepo.IsLocationUnderCycleCount(toLocation.WhsCode, toLocation.LocationCode)
+// 		if err != nil {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+// 				"error": "Failed to check cycle count status: " + err.Error(),
+// 			})
+// 		}
+// 		if underCount {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusLocked).JSON(fiber.Map{
+// 				"error": "Location " + toLocation.LocationCode + " is currently under cycle count, transfer is not allowed",
+// 			})
+// 		}
+
+// 	}
+
+// 	var location models.Location
+// 	if err := tx.Where("location_code = ?", input.ToLocation).First(&location).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "To Location is not registered"})
+// 	}
+
+// 	var inventory models.Inventory
+// 	if err := tx.Where("id = ? AND location = ? AND qty_available > 0", inventoryID, input.FromLocation).First(&inventory).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Inventory not found or not available"})
+// 	}
+
+// 	if inventory.QtyAvailable > input.QtyTransfer {
+// 		isSplit = true
+// 	}
+
+// 	if inventory.Location != input.FromLocation {
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Inventory not found or not available"})
+// 	}
+
+// 	if input.QtyTransfer > inventory.QtyAvailable {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Qty Transfer is greater than available quantity"})
+// 	}
+
+// 	var newInventory models.Inventory
+// 	newInventory.OwnerCode = inventory.OwnerCode
+// 	newInventory.DivisionCode = inventory.DivisionCode
+// 	newInventory.Uom = inventory.Uom
+// 	newInventory.InboundID = inventory.InboundID
+// 	newInventory.InboundDetailId = inventory.InboundDetailId
+// 	newInventory.ItemId = inventory.ItemId
+// 	newInventory.ItemCode = inventory.ItemCode
+// 	newInventory.Barcode = inventory.Barcode
+// 	newInventory.WhsCode = inventory.WhsCode
+// 	newInventory.Pallet = inventory.Pallet
+// 	newInventory.Location = location.LocationCode
+// 	newInventory.QaStatus = inventory.QaStatus
+// 	newInventory.QtyOrigin = float64(input.QtyTransfer)
+// 	newInventory.QtyOnhand = float64(input.QtyTransfer)
+// 	newInventory.QtyAvailable = float64(input.QtyTransfer)
+// 	newInventory.Trans = "TRANSFER"
+// 	newInventory.IsTransfer = true
+// 	newInventory.TransferFrom = inventory.ID
+// 	newInventory.RecDate = inventory.RecDate
+// 	newInventory.ExpDate = inventory.ExpDate
+// 	newInventory.ProdDate = inventory.ProdDate
+// 	newInventory.LotNumber = inventory.LotNumber
+// 	newInventory.InventoryNumber = inventory.InventoryNumber
+// 	newInventory.CaseNumber = inventory.CaseNumber
+// 	newInventory.CartonNumber = inventory.CartonNumber
+// 	newInventory.SerialNumber = inventory.SerialNumber
+// 	newInventory.CreatedAt = time.Now()
+// 	newInventory.CreatedBy = int(ctx.Locals("userID").(float64))
+
+// 	// if isSplit {
+// 	// 	newPallet, err := invetoryRepo.GeneratePalletID()
+// 	// 	if err != nil {
+// 	// 		tx.Rollback()
+// 	// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 	// 	}
+
+// 	// 	newInventory.Pallet = newPallet
+// 	// }
+
+// 	// Ganti logic isSplit untuk pallet assignment
+// 	if input.ToPallet != "" {
+// 		// User memilih pallet tujuan → pakai langsung, tidak generate baru
+// 		newInventory.Pallet = input.ToPallet
+// 	} else if isSplit {
+// 		newPallet, err := invetoryRepo.GeneratePalletID()
+// 		if err != nil {
+// 			tx.Rollback()
+// 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 		}
+// 		newInventory.Pallet = newPallet
+// 	}
+// 	// jika tidak split dan tidak ada to_pallet → pakai pallet lama (behavior existing)
+
+// 	if err := tx.Create(&newInventory).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	// Record destination inventory movement
+// 	destMovement := models.InventoryMovement{
+// 		MovementID:         movementID,
+// 		InventoryID:        newInventory.ID,
+// 		RefType:            "TRANSFER",
+// 		RefID:              inventory.ID,
+// 		ItemID:             newInventory.ItemId,
+// 		ItemCode:           newInventory.ItemCode,
+// 		QtyOnhandChange:    newInventory.QtyOnhand,
+// 		QtyAvailableChange: newInventory.QtyAvailable,
+// 		QtyAllocatedChange: 0,
+// 		QtySuspendChange:   0,
+// 		QtyShippedChange:   0,
+// 		FromWhsCode:        inventory.WhsCode,
+// 		ToWhsCode:          newInventory.WhsCode,
+// 		FromLocation:       input.FromLocation,
+// 		ToLocation:         location.LocationCode,
+// 		OldQaStatus:        inventory.QaStatus,
+// 		NewQaStatus:        newInventory.QaStatus,
+// 		FromDivision:       inventory.DivisionCode,
+// 		ToDivision:         newInventory.DivisionCode,
+// 		FromPallet:         inventory.Pallet,    // ← BARU
+// 		ToPallet:           newInventory.Pallet, // ← BARU
+// 		Reason:             "TRANSFER USING SCANNER",
+// 		CreatedBy:          int(ctx.Locals("userID").(float64)),
+// 		CreatedAt:          time.Now(),
+// 	}
+
+// 	if err := tx.Create(&destMovement).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+// 			"success": false,
+// 			"error":   "Failed to record destination movement",
+// 		})
+// 	}
+
+// 	var oldInventory models.Inventory
+// 	if err := tx.Where("id = ?", inventoryID).First(&oldInventory).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	oldInventory.QtyOrigin = oldInventory.QtyOrigin - float64(input.QtyTransfer)
+// 	oldInventory.QtyOnhand = oldInventory.QtyOnhand - float64(input.QtyTransfer)
+// 	oldInventory.QtyAvailable = oldInventory.QtyAvailable - float64(input.QtyTransfer)
+// 	oldInventory.UpdatedAt = time.Now()
+// 	oldInventory.UpdatedBy = int(ctx.Locals("userID").(float64))
+
+// 	if err := tx.Select("qty_origin", "qty_onhand", "qty_available", "updated_at", "updated_by").Updates(&oldInventory).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	// Record source inventory movement
+// 	sourceMovement := models.InventoryMovement{
+// 		MovementID:         movementID,
+// 		InventoryID:        oldInventory.ID,
+// 		RefType:            "TRANSFER",
+// 		RefID:              newInventory.ID,
+// 		ItemID:             oldInventory.ItemId,
+// 		ItemCode:           oldInventory.ItemCode,
+// 		QtyOnhandChange:    -input.QtyTransfer,
+// 		QtyAvailableChange: -input.QtyTransfer,
+// 		QtyAllocatedChange: 0,
+// 		QtySuspendChange:   0,
+// 		QtyShippedChange:   0,
+// 		FromWhsCode:        oldInventory.WhsCode,
+// 		ToWhsCode:          newInventory.WhsCode,
+// 		FromLocation:       input.FromLocation,
+// 		// ToLocation:         input.ToLocation,
+// 		ToLocation:   location.LocationCode,
+// 		OldQaStatus:  oldInventory.QaStatus,
+// 		NewQaStatus:  newInventory.QaStatus,
+// 		FromDivision: inventory.DivisionCode,
+// 		ToDivision:   newInventory.DivisionCode,
+// 		FromPallet:   inventory.Pallet,    // ← BARU
+// 		ToPallet:     newInventory.Pallet, // ← BARU
+// 		Reason:       "TRANSFER USING SCANNER",
+// 		CreatedBy:    int(ctx.Locals("userID").(float64)),
+// 		CreatedAt:    time.Now(),
+// 	}
+
+// 	if err := tx.Create(&sourceMovement).Error; err != nil {
+// 		tx.Rollback()
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+// 			"success": false,
+// 			"error":   "Failed to record source movement",
+// 		})
+// 	}
+
+// 	if err := tx.Commit().Error; err != nil {
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+// 	}
+
+// 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"success": true, "message": "Transfer successful"})
+// }
 
 func (c *MobileInventoryController) GetPalletsByLocation(ctx *fiber.Ctx) error {
 	location := strings.TrimSpace(ctx.Query("location"))
