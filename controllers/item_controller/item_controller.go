@@ -307,18 +307,37 @@ func (c *ProductController) UpdateProduct(ctx *fiber.Ctx) error {
 	}
 
 	// Upsert UomConversion for base UOM
+	// var uomConversion models.UomConversion
+	// c.DB.Where("item_code = ? AND is_base = ?", product.ItemCode, true).First(&uomConversion)
+	// if uomConversion.ID != 0 {
+	// 	c.DB.Model(&models.UomConversion{}).
+	// 		Where("id = ?", uomConversion.ID).
+	// 		Updates(map[string]interface{}{
+	// 			"ean":             input.GMC,
+	// 			"from_uom":        input.Uom,
+	// 			"to_uom":          input.Uom,
+	// 			"updated_at":      time.Now(),
+	// 			"updated_by":      userID,
+	// 			"conversion_rate": 1,
+	// 		})
+	// } else {
+	// 	newConv := models.UomConversion{
+	// 		ItemID:         product.ID,
+	// 		ItemCode:       product.ItemCode,
+	// 		Ean:            input.GMC,
+	// 		FromUom:        input.Uom,
+	// 		ToUom:          input.Uom,
+	// 		ConversionRate: 1,
+	// 		IsBase:         true,
+	// 		CreatedBy:      userID,
+	// 		UpdatedBy:      userID,
+	// 	}
+	// 	c.DB.Create(&newConv)
+	// }
+
 	var uomConversion models.UomConversion
-	c.DB.Where("item_code = ? AND is_base = ?", product.ItemCode, true).First(&uomConversion)
-	if uomConversion.ID != 0 {
-		c.DB.Model(&models.UomConversion{}).Where("id = ?", uomConversion.ID).Updates(map[string]interface{}{
-			"ean":             input.GMC,
-			"from_uom":        input.Uom,
-			"to_uom":          input.Uom,
-			"updated_at":      time.Now(),
-			"updated_by":      userID,
-			"conversion_rate": 1,
-		})
-	} else {
+	c.DB.Where("item_code = ? AND ean = ?", product.ItemCode, input.GMC).First(&uomConversion)
+	if uomConversion.ID == 0 {
 		newConv := models.UomConversion{
 			ItemID:         product.ID,
 			ItemCode:       product.ItemCode,
