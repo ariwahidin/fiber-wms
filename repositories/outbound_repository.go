@@ -505,7 +505,7 @@ func (r *OutboundRepository) GetPickingSheet(outbound_id int) ([]PaperPickingShe
         from outbound_pickings a
         inner join products b on a.item_id = b.id
         inner join outbound_details od on od.id = a.outbound_detail_id
-        inner join uom_conversions uc on uc.item_code = b.item_code and uc.from_uom = od.uom AND uc.to_uom = b.uom
+        inner join uom_conversions uc on uc.item_code = b.item_code and uc.from_uom = od.uom AND uc.ean = b.barcode AND uc.to_uom = b.uom
         inner join inventories c on a.inventory_id = c.id
         inner join outbound_headers e on a.outbound_id = e.id
         inner join customers f on e.customer_code = f.customer_code
