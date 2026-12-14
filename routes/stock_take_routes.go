@@ -31,6 +31,11 @@ func SetupStockTakeRoutes(app *fiber.App) {
 	api.Get("/", stockTakeController.GetAllStockTake)
 	api.Get("/stats", stockTakeController.GetStockTakeStats)
 	api.Get("/summary", stockTakeController.GetAllStockTakeSummary)
+
+	// Searchable lookup for the Stock Take scan form.
+	// Suggested location/product and lot choices are sourced from stock_take_items.
+	api.Get("/:code/lookup", stockTakeController.LookupStockTake)
+
 	api.Get("/:code", stockTakeController.GetStockTakeDetail)
 	api.Get("/:code/print", stockTakeController.GetStockTakePrintDetail)
 	api.Post("/generate", stockTakeController.GenerateDataStockTake)
@@ -67,5 +72,4 @@ func SetupStockTakeRoutes(app *fiber.App) {
 
 	batchAPI.Post("/:code/complete", stockTakeBatchController.CompleteStockTakeBatch)
 	batchAPI.Post("/:code/cancel", stockTakeBatchController.CancelStockTakeBatch)
-
 }

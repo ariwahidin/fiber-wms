@@ -1860,6 +1860,170 @@ func (c *StockTakeController) GetCardStockTake(ctx *fiber.Ctx) error {
 	})
 }
 
+// StockTakeLookupItem is the normalized response used by the Stock Take
+// selection dialogs. Suggested values always come from stock_take_items.
+type StockTakeLookupItem struct {
+	Value     string `json:"value"`
+	Label     string `json:"label"`
+	Code      string `json:"code,omitempty"`
+	Name      string `json:"name,omitempty"`
+	Barcode   string `json:"barcode,omitempty"`
+	OwnerCode string `json:"owner_code,omitempty"`
+	WhsCode   string `json:"whs_code,omitempty"`
+	Area      string `json:"area,omitempty"`
+	Row       string `json:"row,omitempty"`
+	Bay       string `json:"bay,omitempty"`
+	Level     string `json:"level,omitempty"`
+	Bin       string `json:"bin,omitempty"`
+}
+
+// LookupStockTake returns searchable choices for the Stock Take scan form.
+// Supported types: locations, products, lots.
+// Suggested locations/products and all lot numbers are sourced from
+// stock_take_items; inventory is intentionally not queried here.
+func (c *StockTakeController) LookupStockTake(ctx *fiber.Ctx) error {
+	code := strings.TrimSpace(ctx.Params("code"))
+	lookupType := strings.ToLower(strings.TrimSpace(ctx.Query("type")))
+	source := strings.ToLower(strings.TrimSpace(ctx.Query("source", "suggested")))
+	search := strings.TrimSpace(ctx.Query("search"))
+	locationFilter := strings.TrimSpace(ctx.Query("location"))
+	skuFilter := strings.TrimSpace(ctx.Query("sku"))
+
+	if code == "" {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Stock take code is required"})
+	}
+
+	var stockTake models.StockTake
+	if err := c.DB.Where("code = ?", code).First(&stockTake).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"success": false, "message": "Stock take session not found"})
+		}
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to load stock take session", "error": err.Error()})
+	}
+
+	page, err := strconv.Atoi(ctx.Query("page", "1"))
+	if err != nil || page < 1 {
+		page = 1
+	}
+	pageSize, err := strconv.Atoi(ctx.Query("page_size", "30"))
+	if err != nil || pageSize < 1 {
+		pageSize = 30
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	offset := (page - 1) * pageSize
+	keyword := "%" + search + "%"
+
+	var rows []StockTakeLookupItem
+	var total int64
+
+	switch lookupType {
+	case "locations":
+		if source == "suggested" {
+			q := c.DB.Table("stock_take_items sti").
+				Select("LTRIM(RTRIM(sti.location)) AS value, LTRIM(RTRIM(sti.location)) AS label").
+				Where("sti.stock_take_id = ?", stockTake.ID).
+				Where("sti.deleted_at IS NULL").
+				Where("NULLIF(LTRIM(RTRIM(sti.location)), '') IS NOT NULL").
+				Group("LTRIM(RTRIM(sti.location))")
+			if search != "" {
+				q = q.Where("LTRIM(RTRIM(sti.location)) LIKE ?", keyword)
+			}
+			if err := q.Count(&total).Error; err != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to count suggested locations", "error": err.Error()})
+			}
+			if err := q.Order("value ASC").Offset(offset).Limit(pageSize).Scan(&rows).Error; err != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to load suggested locations", "error": err.Error()})
+			}
+		} else if source == "master" {
+			q := c.DB.Model(&models.Location{}).Where("is_active = ?", true)
+			if search != "" {
+				q = q.Where("location_code LIKE ?", keyword)
+			}
+			if err := q.Count(&total).Error; err != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to count master locations", "error": err.Error()})
+			}
+			var locations []models.Location
+			if err := q.Select("id, location_code, owner_code, whs_code, area, row, bay, level, bin").Order("location_code ASC").Offset(offset).Limit(pageSize).Find(&locations).Error; err != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to load master locations", "error": err.Error()})
+			}
+			for _, loc := range locations {
+				rows = append(rows, StockTakeLookupItem{Value: loc.LocationCode, Label: loc.LocationCode, Code: loc.LocationCode, OwnerCode: loc.OwnerCode, WhsCode: loc.WhsCode, Area: loc.Area, Row: loc.Row, Bay: loc.Bay, Level: loc.Level, Bin: loc.Bin})
+			}
+		} else {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Invalid location source. Use suggested or master"})
+		}
+
+	case "products":
+		if source == "suggested" {
+			q := c.DB.Table("stock_take_items sti").
+				Joins("INNER JOIN products p ON p.id = sti.item_id AND p.deleted_at IS NULL").
+				Where("sti.stock_take_id = ?", stockTake.ID).
+				Where("sti.deleted_at IS NULL").
+				Where("NULLIF(LTRIM(RTRIM(p.item_code)), '') IS NOT NULL")
+			if search != "" {
+				q = q.Where("(p.item_code LIKE ? OR p.item_name LIKE ? OR p.barcode LIKE ?)", keyword, keyword, keyword)
+			}
+			if err := q.Distinct("p.id").Count(&total).Error; err != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to count suggested products", "error": err.Error()})
+			}
+			if err := q.Select("p.item_code AS value, p.item_name AS label, p.item_code AS code, p.item_name AS name, p.barcode AS barcode").Distinct().Order("p.item_code ASC").Offset(offset).Limit(pageSize).Scan(&rows).Error; err != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to load suggested products", "error": err.Error()})
+			}
+		} else if source == "master" {
+			q := c.DB.Model(&models.Product{})
+			if search != "" {
+				q = q.Where("(item_code LIKE ? OR item_name LIKE ? OR barcode LIKE ?)", keyword, keyword, keyword)
+			}
+			if err := q.Count(&total).Error; err != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to count master products", "error": err.Error()})
+			}
+			if err := q.Select("item_code AS value, item_name AS label, item_code AS code, item_name AS name, barcode").Order("item_code ASC").Offset(offset).Limit(pageSize).Scan(&rows).Error; err != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to load master products", "error": err.Error()})
+			}
+		} else {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Invalid product source. Use suggested or master"})
+		}
+
+	case "lots":
+		q := c.DB.Table("stock_take_items sti").
+			Select("LTRIM(RTRIM(sti.lot_number)) AS value, LTRIM(RTRIM(sti.lot_number)) AS label").
+			Where("sti.stock_take_id = ?", stockTake.ID).
+			Where("sti.deleted_at IS NULL").
+			Where("NULLIF(LTRIM(RTRIM(sti.lot_number)), '') IS NOT NULL").
+			Group("LTRIM(RTRIM(sti.lot_number))")
+		if search != "" {
+			q = q.Where("LTRIM(RTRIM(sti.lot_number)) LIKE ?", keyword)
+		}
+		if locationFilter != "" {
+			q = q.Where("sti.location = ?", locationFilter)
+		}
+		if skuFilter != "" {
+			q = q.Joins("INNER JOIN products p ON p.id = sti.item_id AND p.deleted_at IS NULL").Where("p.item_code = ?", skuFilter)
+		}
+		if err := q.Count(&total).Error; err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to count lot numbers", "error": err.Error()})
+		}
+		if err := q.Order("value ASC").Offset(offset).Limit(pageSize).Scan(&rows).Error; err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to load lot numbers", "error": err.Error()})
+		}
+
+	default:
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Invalid lookup type. Use locations, products, or lots"})
+	}
+
+	totalPages := int64(0)
+	if total > 0 {
+		totalPages = (total + int64(pageSize) - 1) / int64(pageSize)
+	}
+	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
+		"success": true,
+		"data":    rows,
+		"meta":    fiber.Map{"page": page, "page_size": pageSize, "total": total, "total_pages": totalPages},
+	})
+}
+
 func (c *StockTakeController) LoadLocations(ctx *fiber.Ctx) error {
 	var locations []models.Location
 
