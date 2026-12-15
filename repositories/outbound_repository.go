@@ -542,7 +542,8 @@ func (r *OutboundRepository) GetPickingSheet(outbound_id int) ([]PaperPickingShe
         od.uom,
 		ips.use_carton_number,
 		ips.use_fifo,
-		ips.use_serial_number
+		ips.use_serial_number,
+		a.quantity,
         Order By a.outbound_detail_id ASC`
 
 	fmt.Println("Picking Sheet Query Executed")
