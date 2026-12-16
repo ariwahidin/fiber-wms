@@ -75,6 +75,13 @@ func SeedCategory(db *gorm.DB) {
 func SeedUoms(db *gorm.DB) {
 	uoms := []models.Uom{
 		{Code: "PCS", Name: "PCS"},
+		{Code: "BOX", Name: "BOX"},
+		{Code: "CARTON", Name: "CARTON"},
+		{Code: "GROSS", Name: "GROSS"},
+		{Code: "DOZEN", Name: "DOZEN"},
+		{Code: "SET", Name: "SET"},
+		{Code: "PACK", Name: "PACK"},
+		{Code: "CASE", Name: "CASE"},
 	}
 
 	for _, u := range uoms {

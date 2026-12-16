@@ -76,10 +76,11 @@ func (c *MobileInboundController) GetListInbound(ctx *fiber.Ctx) error {
 
 func (c *MobileInboundController) CheckItem(ctx *fiber.Ctx) error {
 	var scanInbound struct {
-		InboundNo string `json:"inboundNo"`
-		Location  string `json:"location"`
-		Barcode   string `json:"barcode"`
-		Sku       string `json:"sku"`
+		InboundNo       string `json:"inboundNo"`
+		Location        string `json:"location"`
+		Barcode         string `json:"barcode"`
+		Sku             string `json:"sku"`
+		InboundDetailID uint   `json:"inboundDetailId"`
 	}
 
 	if err := ctx.BodyParser(&scanInbound); err != nil {
@@ -91,70 +92,73 @@ func (c *MobileInboundController) CheckItem(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Inbound not found", "message": "Inbound not found"})
 	}
 
-	var singleInboundDetail models.InboundDetail
+	itemCodeSelected := strings.TrimSpace(scanInbound.Sku)
+	barcodeSelected := strings.TrimSpace(scanInbound.Barcode)
+	var product models.Product
+	var uomConversion models.UomConversion
 
-	if scanInbound.Barcode != "" {
-		if err := c.DB.Where("inbound_id = ? AND barcode = ?", inboundHeader.ID, scanInbound.Barcode).First(&singleInboundDetail).Error; err != nil {
+	if itemCodeSelected != "" {
+		if err := c.DB.Where("item_code = ? AND owner_code = ?", itemCodeSelected, inboundHeader.OwnerCode).First(&product).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
-				return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Item with EAN : " + scanInbound.Barcode + " not found in inbound details", "message": "Item not found in inbound details"})
+				return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Product not found", "message": "Product not found"})
+			}
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		}
+
+		if barcodeSelected == "" {
+			barcodeSelected = product.Barcode
+		}
+
+		err := c.DB.Where("item_code = ? AND ean = ?", itemCodeSelected, barcodeSelected).First(&uomConversion).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Keep the existing placeholder-EAN migration behavior for products
+			// whose UOM conversion still uses the SKU as its EAN.
+			if errPlaceholder := c.DB.Where("item_code = ? AND ean = ?", itemCodeSelected, itemCodeSelected).First(&uomConversion).Error; errPlaceholder == nil {
+				if barcodeSelected != "" && barcodeSelected != itemCodeSelected {
+					if err := c.DB.Model(&uomConversion).Update("ean", barcodeSelected).Error; err != nil {
+						return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update EAN", "message": err.Error()})
+					}
+
+					if err := c.DB.Model(&models.Product{}).
+						Where("item_code = ? AND barcode = ? AND gmc = ?", itemCodeSelected, itemCodeSelected, itemCodeSelected).
+						Updates(map[string]interface{}{"barcode": barcodeSelected, "gmc": barcodeSelected}).Error; err != nil {
+						return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update product barcode", "message": err.Error()})
+					}
+
+					if err := c.DB.Model(&models.InboundDetail{}).
+						Where("inbound_no = ? AND item_code = ? AND barcode = ?", scanInbound.InboundNo, itemCodeSelected, itemCodeSelected).
+						Update("barcode", barcodeSelected).Error; err != nil {
+						return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update inbound detail barcode", "message": err.Error()})
+					}
+				}
+			} else {
+				return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Item not found in UOM conversion", "message": "Item not found in UOM conversion"})
+			}
+		} else if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		}
+	} else {
+		if barcodeSelected == "" {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Barcode or SKU is required", "message": "Barcode or SKU is required"})
+		}
+		if err := c.DB.Table("uom_conversions AS uc").
+			Select("uc.*").
+			Joins("INNER JOIN products p ON p.item_code = uc.item_code").
+			Where("uc.ean = ? AND p.owner_code = ?", barcodeSelected, inboundHeader.OwnerCode).
+			First(&uomConversion).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Item with EAN : " + barcodeSelected + " not found in UOM conversion", "message": "Item not found in UOM conversion"})
+			}
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		}
+		itemCodeSelected = uomConversion.ItemCode
+		if err := c.DB.Where("item_code = ? AND owner_code = ?", itemCodeSelected, inboundHeader.OwnerCode).First(&product).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Product not found", "message": "Product not found"})
 			}
 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
 	}
-
-	var itemCodeSelected string
-	var barcodeSelected string
-	if scanInbound.Sku != "" {
-		itemCodeSelected = scanInbound.Sku
-		barcodeSelected = scanInbound.Barcode
-	} else {
-		itemCodeSelected = singleInboundDetail.ItemCode
-		barcodeSelected = singleInboundDetail.Barcode
-	}
-
-	var uomConversion models.UomConversion
-
-	if scanInbound.Sku != "" {
-		// Cari by item_code
-		if err := c.DB.Where("item_code = ?", itemCodeSelected).First(&uomConversion).Error; err != nil {
-			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Item not found in UOM conversion", "message": "Item not found in UOM conversion"})
-		}
-
-		// Jika ean masih pakai item_code sebagai placeholder → update ke EAN real
-		if uomConversion.Ean == itemCodeSelected {
-			if err := c.DB.Model(&uomConversion).Update("ean", barcodeSelected).Error; err != nil {
-				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update EAN", "message": err.Error()})
-			}
-
-			// Update juga barcode & gmc di products
-			if err := c.DB.Model(&models.Product{}).
-				Where("item_code = ? AND barcode = ? AND gmc = ?", itemCodeSelected, itemCodeSelected, itemCodeSelected).
-				Updates(map[string]interface{}{
-					"barcode": barcodeSelected,
-					"gmc":     barcodeSelected,
-				}).Error; err != nil {
-				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update product barcode", "message": err.Error()})
-			}
-
-			// Update barcode di inbound_details yang masih pakai item_code sebagai placeholder
-			if err := c.DB.Model(&models.InboundDetail{}).
-				Where("inbound_no = ? AND item_code = ? AND barcode = ?", scanInbound.InboundNo, itemCodeSelected, itemCodeSelected).
-				Update("barcode", barcodeSelected).Error; err != nil {
-				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update inbound detail barcode", "message": err.Error()})
-			}
-		}
-
-	} else {
-		// Flow normal: cari by EAN hasil scan
-		if err := c.DB.Where("ean = ? and item_code = ?", barcodeSelected, itemCodeSelected).First(&uomConversion).Error; err != nil {
-			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Item not found in UOM conversion", "message": "Item not found in UOM conversion"})
-		}
-	}
-
-	// if err := c.DB.Where("ean = ?", scanInbound.Barcode).
-	// 	First(&uomConversion).Error; err != nil {
-	// 	return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Item not found in UOM conversion", "message": "Item not found in UOM conversion"})
-	// }
 
 	var inventory models.Inventory
 	if err := c.DB.Where("pallet = ?", scanInbound.Location).First(&inventory).Error; err != nil {
@@ -167,29 +171,21 @@ func (c *MobileInboundController) CheckItem(ctx *fiber.Ctx) error {
 	}
 
 	var inboundDetail []models.InboundDetail
-
-	if errID := c.DB.Where("inbound_id = ? AND item_code = ? AND uom = ?", inboundHeader.ID, uomConversion.ItemCode, uomConversion.FromUom).
-		Find(&inboundDetail).Error; errID != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": errID.Error()})
+	inboundDetailQuery := c.DB.Where("inbound_id = ? AND item_code = ?", inboundHeader.ID, uomConversion.ItemCode)
+	if scanInbound.InboundDetailID > 0 {
+		inboundDetailQuery = inboundDetailQuery.Where("id = ?", scanInbound.InboundDetailID)
 	}
-
+	if err := inboundDetailQuery.Find(&inboundDetail).Error; err != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
 	if len(inboundDetail) < 1 {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Item with EAN " + barcodeSelected + " not found in inbound details", "message": "Item not found in inbound details"})
 	}
 
-	var product models.Product
-	if err := c.DB.Where("item_code = ?", uomConversion.ItemCode).First(&product).Error; err != nil {
-		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Product not found", "message": "Product not found"})
-	}
-
-	if product.HasSerial == "Y" {
-		return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
-			"success":   true,
-			"message":   "Item checked successfully",
-			"data":      inboundDetail,
-			"length":    len(inboundDetail),
-			"is_serial": true,
-		})
+	uomRepo := repositories.NewUomRepository(c.DB)
+	conversion, err := uomRepo.ConversionQty(product.ItemCode, 1, uomConversion.FromUom)
+	if err != nil {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "UOM conversion failed: " + err.Error(), "message": "UOM conversion failed: " + err.Error()})
 	}
 
 	var inventoryPolicy models.InventoryPolicy
@@ -197,48 +193,54 @@ func (c *MobileInboundController) CheckItem(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}
 
-	if inventoryPolicy.UseFEFO {
-		return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
-			"success":   true,
-			"message":   "Item checked successfully",
-			"is_serial": false,
-			"is_fefo":   true,
-			"length":    len(inboundDetail),
-			"data":      inboundDetail,
-		})
+	uomResponse := fiber.Map{
+		"item_code":       uomConversion.ItemCode,
+		"ean":             barcodeSelected,
+		"from_uom":        uomConversion.FromUom,
+		"to_uom":          conversion.ToUom,
+		"conversion_rate": conversion.Rate,
+		"rate":            conversion.Rate,
 	}
 
-	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
+	response := fiber.Map{
 		"success":   true,
 		"message":   "Item checked successfully",
 		"data":      inboundDetail,
 		"length":    len(inboundDetail),
-		"is_serial": false,
-	})
+		"is_serial": product.HasSerial == "Y",
+		"is_fefo":   inventoryPolicy.UseFEFO,
+		"product":   product,
+		"uom":       uomResponse,
+	}
+
+	return ctx.Status(fiber.StatusOK).JSON(response)
 }
 
 func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 
 	var scanInbound struct {
-		ID           int      `json:"id"`
-		InboundNo    string   `json:"inboundNo"`
-		Location     string   `json:"location"`
-		Sku          string   `json:"sku"`
-		Barcode      string   `json:"barcode"`
-		ScanType     string   `json:"scanType"`
-		WhsCode      string   `json:"whsCode"`
-		QaStatus     string   `json:"qaStatus"`
-		Serial       string   `json:"serial"`
-		QtyScan      float64  `json:"qtyScan"`
-		ProdDate     string   `json:"prodDate"`
-		ExpDate      string   `json:"expDate"`
-		LotNo        string   `json:"lotNo"`
-		QrRaw        string   `json:"qrRaw"`
-		Uploaded     bool     `json:"uploaded"`
-		InnerSerials []string `json:"innerSerials"`
-		CaseNumber   string   `json:"caseNumber"`
-		CartonNumber string   `json:"cartonNumber"`
-		ItemModel    string   `json:"itemModel"`
+		ID              int      `json:"id"`
+		InboundNo       string   `json:"inboundNo"`
+		Location        string   `json:"location"`
+		Sku             string   `json:"sku"`
+		Barcode         string   `json:"barcode"`
+		ScanType        string   `json:"scanType"`
+		WhsCode         string   `json:"whsCode"`
+		QaStatus        string   `json:"qaStatus"`
+		Serial          string   `json:"serial"`
+		QtyScan         float64  `json:"qtyScan"`
+		PackageType     string   `json:"packageType"`
+		PackageQty      float64  `json:"packageQty"`
+		ProdDate        string   `json:"prodDate"`
+		ExpDate         string   `json:"expDate"`
+		LotNo           string   `json:"lotNo"`
+		QrRaw           string   `json:"qrRaw"`
+		Uploaded        bool     `json:"uploaded"`
+		InnerSerials    []string `json:"innerSerials"`
+		CaseNumber      string   `json:"caseNumber"`
+		CartonNumber    string   `json:"cartonNumber"`
+		ItemModel       string   `json:"itemModel"`
+		InboundDetailID uint     `json:"inboundDetailId"`
 	}
 
 	if err := ctx.BodyParser(&scanInbound); err != nil {
@@ -281,29 +283,65 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 
 	var product models.Product
 	var uomConversion models.UomConversion
+	barcodeSelected := strings.TrimSpace(scanInbound.Barcode)
+	skuSelected := strings.TrimSpace(scanInbound.Sku)
 
-	if scanInbound.Sku != "" {
-
-		if err := tx.Where("item_code = ? AND owner_code = ?", scanInbound.Sku, inboundHeader.OwnerCode).First(&product).Error; err != nil {
+	if skuSelected != "" {
+		if err := tx.Where("item_code = ? AND owner_code = ?", skuSelected, inboundHeader.OwnerCode).First(&product).Error; err != nil {
 			tx.Rollback()
 			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Product not found", "message": "Product not found"})
 		}
-
-		if err := tx.Where("item_code = ? AND ean = ?", scanInbound.Sku, product.Barcode).First(&uomConversion).Error; err != nil {
-			tx.Rollback()
-			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Item not found in UOM conversion", "message": "Item not found in UOM conversion"})
+		if barcodeSelected == "" {
+			barcodeSelected = product.Barcode
 		}
 
+		err := tx.Where("item_code = ? AND ean = ?", skuSelected, barcodeSelected).First(&uomConversion).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			if errPlaceholder := tx.Where("item_code = ? AND ean = ?", skuSelected, skuSelected).First(&uomConversion).Error; errPlaceholder == nil {
+				if barcodeSelected != "" && barcodeSelected != skuSelected {
+					if err := tx.Model(&uomConversion).Update("ean", barcodeSelected).Error; err != nil {
+						tx.Rollback()
+						return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update EAN", "message": err.Error()})
+					}
+					if err := tx.Model(&models.Product{}).
+						Where("item_code = ? AND barcode = ? AND gmc = ?", skuSelected, skuSelected, skuSelected).
+						Updates(map[string]interface{}{"barcode": barcodeSelected, "gmc": barcodeSelected}).Error; err != nil {
+						tx.Rollback()
+						return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update product barcode", "message": err.Error()})
+					}
+					if err := tx.Model(&models.InboundDetail{}).
+						Where("inbound_no = ? AND item_code = ? AND barcode = ?", scanInbound.InboundNo, skuSelected, skuSelected).
+						Update("barcode", barcodeSelected).Error; err != nil {
+						tx.Rollback()
+						return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to update inbound detail barcode", "message": err.Error()})
+					}
+					product.Barcode = barcodeSelected
+					product.GMC = barcodeSelected
+				}
+			} else {
+				tx.Rollback()
+				return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Item not found in UOM conversion", "message": "Item not found in UOM conversion"})
+			}
+		} else if err != nil {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+		}
 	} else {
-
-		if err := tx.Where("owner_code = ? AND barcode = ?", inboundHeader.OwnerCode, scanInbound.Barcode).First(&product).Error; err != nil {
+		if barcodeSelected == "" {
 			tx.Rollback()
-			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Product not found", "message": "Product not found"})
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Barcode or SKU is required", "message": "Barcode or SKU is required"})
 		}
-
-		if err := tx.Where("ean = ?", product.Barcode).First(&uomConversion).Error; err != nil {
+		if err := tx.Table("uom_conversions AS uc").
+			Select("uc.*").
+			Joins("INNER JOIN products p ON p.item_code = uc.item_code").
+			Where("uc.ean = ? AND p.owner_code = ?", barcodeSelected, inboundHeader.OwnerCode).
+			First(&uomConversion).Error; err != nil {
 			tx.Rollback()
 			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Item not found in UOM conversion", "message": "Item not found in UOM conversion"})
+		}
+		if err := tx.Where("item_code = ? AND owner_code = ?", uomConversion.ItemCode, inboundHeader.OwnerCode).First(&product).Error; err != nil {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Product not found", "message": "Product not found"})
 		}
 	}
 
@@ -318,7 +356,10 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 	}
 
 	queryInboundDetail := tx.Debug().Model(&models.InboundDetail{}).
-		Where("inbound_no = ? AND item_code = ? ", scanInbound.InboundNo, product.ItemCode)
+		Where("inbound_no = ? AND item_code = ?", scanInbound.InboundNo, product.ItemCode)
+	if scanInbound.InboundDetailID > 0 {
+		queryInboundDetail = queryInboundDetail.Where("id = ?", scanInbound.InboundDetailID)
+	}
 
 	if inventoryPolicy.ValidateReceiveScan {
 		if inventoryPolicy.RequireExpiryDate {
@@ -349,7 +390,7 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 
 	var checkPalletInboundBarcode models.InboundBarcode
 	if err := tx.Debug().Where("inbound_id = ? AND pallet = ? AND status = ?", inboundHeader.ID, scanInbound.Location, "in stock").First(&checkPalletInboundBarcode).Error; err != nil {
-		if err != gorm.ErrRecordNotFound {
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			tx.Rollback()
 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -360,19 +401,68 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Pallet " + scanInbound.Location + " already putaway", "message": "Pallet " + scanInbound.Location + " already putaway"})
 	}
 
+	packageQty := scanInbound.PackageQty
+	if packageQty <= 0 {
+		packageQty = scanInbound.QtyScan
+	}
+	if packageQty <= 0 {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Scan quantity must be greater than zero", "message": "Scan quantity must be greater than zero"})
+	}
+
+	uomRepo := repositories.NewUomRepository(tx)
+	conversion, err := uomRepo.ConversionQty(product.ItemCode, packageQty, uomConversion.FromUom)
+	if err != nil {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "UOM conversion failed: " + err.Error(), "message": "UOM conversion failed: " + err.Error()})
+	}
+	if conversion.QtyConverted <= 0 {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Converted quantity must be greater than zero", "message": "Converted quantity must be greater than zero"})
+	}
+
+	plannedConversion, err := uomRepo.ConversionQty(product.ItemCode, inboundDetail.Quantity, inboundDetail.Uom)
+	if err != nil {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Inbound quantity conversion failed: " + err.Error(), "message": "Inbound quantity conversion failed: " + err.Error()})
+	}
+	baseUom := conversion.ToUom
+	if plannedConversion.Rate <= 0 || plannedConversion.QtyConverted <= 0 {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Inbound detail UOM conversion rate must be greater than zero", "message": "Inbound detail UOM conversion rate must be greater than zero"})
+	}
+	if plannedConversion.ToUom != baseUom {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Inbound detail UOM does not match scanned item base UOM", "message": "Inbound detail UOM does not match scanned item base UOM"})
+	}
+
 	inboundBarcodes := []models.InboundBarcode{}
 	if err := tx.Where("inbound_detail_id = ?", inboundDetail.ID).Find(&inboundBarcodes).Error; err != nil {
 		tx.Rollback()
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}
 
-	qtyScanned := 0.0
-
+	qtyScannedBase := 0.0
 	for _, item := range inboundBarcodes {
-		qtyScanned += item.Quantity
+		itemUom := strings.TrimSpace(item.Uom)
+		if itemUom == "" {
+			itemUom = inboundDetail.Uom
+		}
+		if itemUom == baseUom {
+			qtyScannedBase += item.Quantity
+			continue
+		}
+		itemConversion, err := uomRepo.ConversionQty(product.ItemCode, item.Quantity, itemUom)
+		if err != nil {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Existing inbound quantity conversion failed: " + err.Error(), "message": "Existing inbound quantity conversion failed: " + err.Error()})
+		}
+		qtyScannedBase += itemConversion.QtyConverted
 	}
 
-	if inboundDetail.Quantity < scanInbound.QtyScan+qtyScanned {
+	incomingBaseQty := conversion.QtyConverted
+	incomingDetailQty := incomingBaseQty / plannedConversion.Rate
+	if plannedConversion.QtyConverted+0.000001 < incomingBaseQty+qtyScannedBase {
 		tx.Rollback()
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Quantity exceeds planned receipt", "message": "Quantity exceeds planned receipt"})
 	}
@@ -386,20 +476,11 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 	// ── Case 1: CARTON dengan inner serial range ──────────────────────────
 	if len(scanInbound.InnerSerials) > 0 {
 
-		// Validasi total qty tidak melebihi plan
-		if inboundDetail.Quantity < scanInbound.QtyScan+qtyScanned {
+		if float64(len(scanInbound.InnerSerials))-incomingBaseQty > 0.000001 || incomingBaseQty-float64(len(scanInbound.InnerSerials)) > 0.000001 {
 			tx.Rollback()
 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"error":   "Quantity exceeds planned receipt",
-				"message": "Quantity exceeds planned receipt",
-			})
-		}
-
-		if len(scanInbound.InnerSerials) != int(scanInbound.QtyScan) {
-			tx.Rollback()
-			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-				"error":   "Quantity scan does not match with total length of serial numbers",
-				"message": "Quantity scan does not match with total length of serial numbers",
+				"error":   "Quantity scan does not match with total length of serial numbers after UOM conversion",
+				"message": "Quantity scan does not match with total length of serial numbers after UOM conversion",
 			})
 		}
 
@@ -407,9 +488,7 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 			// Cek duplikat serial
 			var existing models.InboundBarcode
 
-			// if scanInbound.Serial != "" && product.HasSerial == "Y" {
-			if scanInbound.Serial != "" {
-
+			if strings.TrimSpace(sn) != "" {
 				if err := tx.Where("item_code = ? AND serial_number = ? AND inbound_id = ? AND case_number = ?", product.ItemCode, sn, inboundHeader.ID, scanInbound.CaseNumber).
 					First(&existing).Error; err == nil {
 					tx.Rollback()
@@ -417,8 +496,10 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 						"error":   "Serial number already scanned: " + sn + " in carton " + scanInbound.CaseNumber,
 						"message": "Serial number already scanned: " + sn + " in carton " + scanInbound.CaseNumber,
 					})
+				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+					tx.Rollback()
+					return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 				}
-
 			}
 
 			cartonNumber := scanInbound.CartonNumber
@@ -430,14 +511,13 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 				inboundHeader, inboundDetail, product, scanInbound.ItemModel,
 				scanInbound.Location, product.Barcode,
 				sn, scanType,
-				1, // qty per serial = 1
+				1/plannedConversion.Rate, // one serial converted to the inbound detail UOM
 				scanInbound.ProdDate, scanInbound.ExpDate,
 				scanInbound.LotNo, scanInbound.QrRaw,
 				cartonNumber,
 				cartonNumber,
 				userID,
 			)
-			// Simpan case number di ScanData jika ada
 			if scanInbound.CaseNumber != "" {
 				record.CaseNumber = scanInbound.CaseNumber
 			}
@@ -448,17 +528,21 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 			}
 		}
 
-		// ── Case 2: Single scan (serial biasa atau barcode) — behavior lama ───
 	} else {
 		var checkInboundBarcode models.InboundBarcode
 		if product.HasSerial == "Y" || scanInbound.Serial != "" {
-
-			if err := tx.Debug().Where("item_code = ? AND barcode = ? AND serial_number = ? AND inbound_id = ?", product.ItemCode, product.Barcode, scanInbound.Serial, inboundHeader.ID).
-				First(&checkInboundBarcode).Error; err != nil {
-				if !errors.Is(err, gorm.ErrRecordNotFound) {
-					tx.Rollback()
-					return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-				}
+			if strings.TrimSpace(scanInbound.Serial) == "" {
+				tx.Rollback()
+				return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Serial number is required", "message": "Serial number is required"})
+			}
+			if incomingBaseQty-1 > 0.000001 || 1-incomingBaseQty > 0.000001 {
+				tx.Rollback()
+				return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Serialized package must contain exactly one serial or include all inner serial numbers", "message": "Serialized package must contain exactly one serial or include all inner serial numbers"})
+			}
+			if err := tx.Where("item_code = ? AND barcode = ? AND serial_number = ? AND inbound_id = ?", product.ItemCode, product.Barcode, scanInbound.Serial, inboundHeader.ID).
+				First(&checkInboundBarcode).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+				tx.Rollback()
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 			}
 		}
 
@@ -472,16 +556,17 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 
 		// Check Case Number Already Scanned
 		if scanInbound.CaseNumber != "" {
-
 			var existingCaseNumber models.InboundBarcode
 			if err := tx.Where("item_code = ? AND case_number = ? AND inbound_id = ?", product.ItemCode, scanInbound.CaseNumber, inboundHeader.ID).
 				First(&existingCaseNumber).Error; err == nil {
 				tx.Rollback()
-
 				return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 					"error":   "Carton number already scanned: " + scanInbound.CaseNumber,
 					"message": "Carton number already scanned: " + scanInbound.CaseNumber,
 				})
+			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+				tx.Rollback()
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 			}
 		}
 
@@ -489,7 +574,7 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 			inboundHeader, inboundDetail, product, scanInbound.ItemModel,
 			scanInbound.Location, product.Barcode,
 			scanInbound.Serial, scanType,
-			scanInbound.QtyScan,
+			incomingDetailQty,
 			scanInbound.ProdDate, scanInbound.ExpDate,
 			scanInbound.LotNo, scanInbound.QrRaw,
 			scanInbound.CaseNumber,
@@ -509,12 +594,23 @@ func (c *MobileInboundController) ScanInbound(ctx *fiber.Ctx) error {
 
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
 		"success": true,
-		"message": fmt.Sprintf("Scan item success (%d records)", func() int {
+		"message": fmt.Sprintf("Scan item success: %.3f %s = %.3f %s (%d records)", packageQty, uomConversion.FromUom, incomingBaseQty, baseUom, func() int {
 			if len(scanInbound.InnerSerials) > 0 {
 				return len(scanInbound.InnerSerials)
 			}
 			return 1
 		}()),
+		"data": fiber.Map{
+			"item_code":       product.ItemCode,
+			"barcode_scanned": barcodeSelected,
+			"qty_scanned":     packageQty,
+			"uom_scanned":     uomConversion.FromUom,
+			"conversion_rate": conversion.Rate,
+			"qty_converted":   incomingBaseQty,
+			"qty_detail":      incomingDetailQty,
+			"detail_uom":      inboundDetail.Uom,
+			"base_uom":        baseUom,
+		},
 	})
 }
 
@@ -1007,14 +1103,6 @@ func (c *MobileInboundController) PutawayAll(ctx *fiber.Ctx) error {
 		})
 	}
 	log.Printf("[PutawayAll] Validate location | location=%s | took=%s", req.Location, time.Since(t))
-
-	// if err := tx.Where("location_code = ?", req.Location).First(&models.Location{}).Error; err != nil {
-	// 	tx.Rollback()
-	// 	return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{
-	// 		"error": "Location " + req.Location + " not registered: " + err.Error(),
-	// 	})
-	// }
-	// log.Printf("[PutawayAll] Validate location | location=%s | took=%s", req.Location, time.Since(t))
 
 	if inventoryPolicy.PickingExcludeLocationsUnderCycleCount {
 

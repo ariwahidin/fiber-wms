@@ -8,36 +8,41 @@ import (
 
 type Product struct {
 	gorm.Model
-	ProductNumber int     `json:"product_number" gorm:"unique"`
-	OwnerCode     string  `json:"owner_code"`
-	ItemCode      string  `json:"item_code"`
-	ItemName      string  `json:"item_name"`
-	UnitModel     string  `json:"unit_model"`
-	Barcode       string  `json:"barcode"`
-	QtyPerCarton  int     `json:"qty_per_carton" gorm:"default:0"`
-	GMC           string  `json:"gmc"`
-	Width         float64 `json:"width" gorm:"default:0"`
-	Length        float64 `json:"length" gorm:"default:0"`
-	Height        float64 `json:"height" gorm:"default:0"`
-	Weight        float64 `json:"weight" gorm:"default:0"`
-	Color         string  `json:"color"`
-	Uom           string  `json:"uom"`
-	CBM           float64 `json:"cbm"`
-	Group         string  `json:"group"`
-	Category      string  `json:"category"`
-	HasWaranty    string  `json:"has_waranty" gorm:"default:'N'"`
-	HasSerial     string  `json:"has_serial" gorm:"default:'N'"`
-	ManualBook    string  `json:"manual_book" gorm:"default:'N'"`
-	HasAdaptor    string  `json:"has_adaptor" gorm:"default:'N'"`
-	Remarks       string  `json:"remarks"`
-	UserDef1      string  `json:"user_def1"`
-	UserDef2      string  `json:"user_def2"`
-	UserDef3      string  `json:"user_def3"`
-	CreatedBy     int
-	UpdatedBy     int
-	DeletedBy     int
-
-	//Additional fields
+	ProductNumber   int     `json:"product_number" gorm:"unique;not null"`
+	OwnerCode       string  `json:"owner_code"`
+	ItemCode        string  `json:"item_code"`
+	ItemName        string  `json:"item_name"`
+	UnitModel       string  `json:"unit_model"`
+	Barcode         string  `json:"barcode"`
+	GMC             string  `json:"gmc"`
+	EANCarton       string  `json:"ean_carton"`
+	EANGross        string  `json:"ean_gross"`
+	EANBox          string  `json:"ean_box"`
+	EANDozen        string  `json:"ean_dozen"`
+	EANCase         string  `json:"ean_case"`
+	EANSet          string  `json:"ean_set"`
+	EANPack         string  `json:"ean_pack"`
+	QtyPerCarton    int     `json:"qty_per_carton" gorm:"default:0"`
+	Width           float64 `json:"width" gorm:"default:0"`
+	Length          float64 `json:"length" gorm:"default:0"`
+	Height          float64 `json:"height" gorm:"default:0"`
+	Weight          float64 `json:"weight" gorm:"default:0"`
+	Color           string  `json:"color"`
+	Uom             string  `json:"uom"`
+	CBM             float64 `json:"cbm"`
+	Group           string  `json:"group"`
+	Category        string  `json:"category"`
+	HasWaranty      string  `json:"has_waranty" gorm:"default:'N'"`
+	HasSerial       string  `json:"has_serial" gorm:"default:'N'"`
+	ManualBook      string  `json:"manual_book" gorm:"default:'N'"`
+	HasAdaptor      string  `json:"has_adaptor" gorm:"default:'N'"`
+	Remarks         string  `json:"remarks"`
+	UserDef1        string  `json:"user_def1"`
+	UserDef2        string  `json:"user_def2"`
+	UserDef3        string  `json:"user_def3"`
+	CreatedBy       int     `json:"created_by"`
+	UpdatedBy       int     `json:"updated_by"`
+	DeletedBy       int     `json:"deleted_by"`
 	ItemCode2       string  `json:"item_code2"`
 	ItemCode3       string  `json:"item_code3"`
 	PcsPeBox        int     `json:"pcs_per_box" gorm:"default:0"`
@@ -48,24 +53,35 @@ type Product struct {
 	PcsPerGross     int     `json:"pcs_per_gross" gorm:"default:0"`
 	CbmPerCarton    float64 `json:"cbm_per_carton" gorm:"default:0"`
 	CbmPerPcs       float64 `json:"cbm_per_pcs" gorm:"default:0"`
-	TonagePerCarton float64 `json:"tonnage_per_carton" gorm:"default:0"`
-	TonagePerPcs    float64 `json:"tonnage_per_pcs" gorm:"default:0"`
+	TonagePerCarton float64 `json:"tonage_per_carton" gorm:"default:0"`
+	TonagePerPcs    float64 `json:"tonage_per_pcs" gorm:"default:0"`
 }
 
-func (p *Product) BeforeCreate(tx *gorm.DB) (err error) {
-	var lastProduct Product
+// ProductNumberCounter serializes ProductNumber allocation across concurrent writers.
+// Apply the accompanying migration and seed it with the current maximum before deployment.
+type ProductNumberCounter struct {
+	ID         uint `gorm:"primaryKey"`
+	LastNumber int  `gorm:"not null"`
+}
 
-	// Cari product dengan nomor terbesar
-	if err := tx.Select("product_number").Order("product_number desc").First(&lastProduct).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
-			p.ProductNumber = 1 // kalau belum ada data
-		} else {
-			return err
-		}
-	} else {
-		p.ProductNumber = lastProduct.ProductNumber + 1
+func (ProductNumberCounter) TableName() string { return "product_number_counters" }
+
+func (p *Product) BeforeCreate(tx *gorm.DB) error {
+	// Atomic UPDATE obtains a row lock until the surrounding insert transaction commits.
+	result := tx.Model(&ProductNumberCounter{}).
+		Where("id = ?", 1).
+		UpdateColumn("last_number", gorm.Expr("last_number + 1"))
+	if result.Error != nil {
+		return result.Error
 	}
-
+	if result.RowsAffected != 1 {
+		return gorm.ErrRecordNotFound
+	}
+	var counter ProductNumberCounter
+	if err := tx.First(&counter, 1).Error; err != nil {
+		return err
+	}
+	p.ProductNumber = counter.LastNumber
 	return nil
 }
 

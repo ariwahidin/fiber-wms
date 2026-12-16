@@ -36,46 +36,6 @@ type ResultUomByEan struct {
 	Rate     float64 `json:"rate"`
 }
 
-// func (r *UomRepository) ConversionQty(item_code string, from_qty int, from_uom string) (UomConversionResult, error) {
-
-// 	var product models.Product
-// 	err := r.DB.Table("products").Where("item_code = ?", item_code).First(&product).Error
-// 	if err != nil {
-// 		return UomConversionResult{}, err
-// 	}
-
-// 	var UomConversion models.UomConversion
-// 	errUom := r.DB.Table("uom_conversions").
-// 		Where("item_code = ? AND from_uom = ? AND to_uom = ?", item_code, from_uom, product.Uom).
-// 		First(&UomConversion).Error
-
-// 	if errUom != nil {
-// 		if errors.Is(errUom, gorm.ErrRecordNotFound) {
-// 			return UomConversionResult{}, errors.New("Failed to convert UOM for item: " + item_code +
-// 				". Conversion from " + from_uom + " to " + product.Uom + " not found")
-// 		}
-// 		return UomConversionResult{}, errUom
-// 	}
-
-// 	if !UomConversion.IsLocked {
-// 		errLock := r.LockUOMIfUsed(item_code, from_uom)
-// 		if errLock != nil {
-// 			return UomConversionResult{}, errLock
-// 		}
-// 	}
-
-// 	conversionQty := float64(from_qty) * UomConversion.ConversionRate
-// 	return UomConversionResult{
-// 		Ean:          UomConversion.Ean,
-// 		Rate:         UomConversion.ConversionRate,
-// 		ItemCode:     item_code,
-// 		FromUom:      from_uom,
-// 		ToUom:        product.Uom,
-// 		FromQty:      from_qty,
-// 		QtyConverted: conversionQty,
-// 	}, nil
-// }
-
 func (r *UomRepository) ConversionQty(itemCode string, fromQty float64, fromUom string) (UomConversionResult, error) {
 	var product models.Product
 	if err := r.DB.Table("products").Where("item_code = ?", itemCode).First(&product).Error; err != nil {

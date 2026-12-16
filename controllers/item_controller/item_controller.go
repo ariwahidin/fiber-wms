@@ -31,6 +31,13 @@ type productInputStruct struct {
 	UnitModel    string  `json:"unit_model"`
 	CBM          float64 `json:"cbm"`
 	GMC          string  `json:"gmc" validate:"required,min=6"`
+	EANCarton    *string `json:"ean_carton"`
+	EANGross     *string `json:"ean_gross"`
+	EANBox       *string `json:"ean_box"`
+	EANDozen     *string `json:"ean_dozen"`
+	EANCase      *string `json:"ean_case"`
+	EANSet       *string `json:"ean_set"`
+	EANPack      *string `json:"ean_pack"`
 	Width        float64 `json:"width"`
 	Length       float64 `json:"length"`
 	Height       float64 `json:"height"`
@@ -64,87 +71,38 @@ type productInputStruct struct {
 
 func (c *ProductController) CreateProduct(ctx *fiber.Ctx) error {
 	var input productInputStruct
-
 	if err := ctx.BodyParser(&input); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-
-	validate := validator.New()
-	if err := validate.Struct(input); err != nil {
+	if err := validator.New().Struct(input); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-
-	// Check UOM exists
-	var uomModel models.Uom
-	if err := c.DB.Where("code = ?", input.Uom).First(&uomModel).Error; err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Uom not found"})
-	}
-
-	// Check duplicate item code
-	var existing models.Product
-	if err := c.DB.Where("item_code = ?", input.ItemCode).First(&existing).Error; err == nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Item code already exists"})
-	}
-
 	userID := int(ctx.Locals("userID").(float64))
-
-	product := models.Product{
-		ItemCode:        input.ItemCode,
-		ItemName:        input.ItemName,
-		UnitModel:       input.UnitModel,
-		CBM:             input.CBM,
-		Barcode:         input.GMC,
-		GMC:             input.GMC,
-		Width:           input.Width,
-		Length:          input.Length,
-		Height:          input.Height,
-		Weight:          input.Weight,
-		Color:           input.Color,
-		Group:           input.Group,
-		QtyPerCarton:    input.QtyPerCarton,
-		Category:        input.Category,
-		HasSerial:       input.Serial,
-		HasWaranty:      input.Waranty,
-		HasAdaptor:      input.Adaptor,
-		ManualBook:      input.ManualBook,
-		Uom:             input.Uom,
-		OwnerCode:       input.OwnerCode,
-		UserDef1:        input.UserDef1,
-		ItemCode2:       input.ItemCode2,
-		ItemCode3:       input.ItemCode3,
-		PcsPeBox:        input.PcsPeBox,
-		PcsPerDozen:     input.PcsPerDozen,
-		PcsPerSet:       input.PcsPerSet,
-		PcsPerPack:      input.PcsPerPack,
-		PcsPerCase:      input.PcsPerCase,
-		PcsPerGross:     input.PcsPerGross,
-		CbmPerCarton:    input.CbmPerCarton,
-		CbmPerPcs:       input.CbmPerPcs,
-		TonagePerCarton: input.TonagePerCarton,
-		TonagePerPcs:    input.TonagePerPcs,
-		CreatedBy:       userID,
+	product := productFromInput(input, userID)
+	err := c.DB.Transaction(func(tx *gorm.DB) error {
+		var owner models.Owner
+		if err := tx.Where("code = ?", product.OwnerCode).First(&owner).Error; err != nil {
+			return fmt.Errorf("owner code '%s' not found", product.OwnerCode)
+		}
+		var uom models.Uom
+		if err := tx.Where("code = ?", product.Uom).First(&uom).Error; err != nil {
+			return fmt.Errorf("UOM '%s' not found", product.Uom)
+		}
+		var count int64
+		if err := tx.Model(&models.Product{}).Where("item_code = ?", product.ItemCode).Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			return fmt.Errorf("Item code already exists")
+		}
+		if err := tx.Create(&product).Error; err != nil {
+			return err
+		}
+		return syncProductUOMConversions(tx, &product, userID)
+	})
+	if err != nil {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-
-	if err := c.DB.Create(&product).Error; err != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-	}
-
-	uomConversion := models.UomConversion{
-		ItemID:         product.ID,
-		ItemCode:       product.ItemCode,
-		Ean:            input.GMC,
-		FromUom:        product.Uom,
-		ToUom:          product.Uom,
-		IsBase:         true,
-		ConversionRate: 1,
-		CreatedBy:      userID,
-	}
-
-	if err := c.DB.Create(&uomConversion).Error; err != nil {
-		c.DB.Delete(&product)
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-	}
-
 	return ctx.Status(fiber.StatusCreated).JSON(fiber.Map{"success": true, "message": "Product created successfully", "data": product})
 }
 
@@ -193,175 +151,133 @@ func (c *ProductController) UpdateProduct(ctx *fiber.Ctx) error {
 	if err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Invalid ID"})
 	}
-
-	var product models.Product
-	if err := c.DB.First(&product, id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Product not found"})
-		}
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-	}
-
 	var input productInputStruct
 	if err := ctx.BodyParser(&input); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-
-	validate := validator.New()
-	if err := validate.Struct(input); err != nil {
+	if err := validator.New().Struct(input); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-
-	// Check if key fields changed — block if transactions exist
-	if input.ItemCode != product.ItemCode || input.Uom != product.Uom || input.GMC != product.GMC {
-		var inboundDetails []models.InboundDetail
-		if err := c.DB.Where("item_id = ?", id).Find(&inboundDetails).Error; err != nil {
-			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-		}
-
-		if len(inboundDetails) > 0 {
-			// Kumpulkan semua inbound_no yang terlibat
-			var inboundNos []string
-			for _, d := range inboundDetails {
-				inboundNos = append(inboundNos, d.InboundNo)
-			}
-
-			// Cek apakah ada header yang sudah complete — kalau ada, block
-			var completeCount int64
-			if err := c.DB.Model(&models.InboundHeader{}).
-				Where("inbound_no IN ? AND status = ?", inboundNos, "complete").
-				Count(&completeCount).Error; err != nil {
-				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-			}
-
-			// Ambil inbound_no yang belum complete
-			var incompleteHeaders []models.InboundHeader
-			if err := c.DB.Select("inbound_no").
-				Where("inbound_no IN ? AND status != ?", inboundNos, "complete").
-				Find(&incompleteHeaders).Error; err != nil {
-				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-			}
-
-			if len(incompleteHeaders) > 0 {
-				var incompleteNos []string
-				for _, h := range incompleteHeaders {
-					incompleteNos = append(incompleteNos, h.InboundNo)
-				}
-
-				// Update barcode hanya di detail yang belum complete
-				if err := c.DB.Model(&models.InboundDetail{}).
-					Where("item_id = ? AND inbound_no IN ?", id, incompleteNos).
-					Update("barcode", input.GMC).Error; err != nil {
-					return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-				}
-			}
-		}
-	}
-
-	// Check UOM exists
-	var uomModel models.Uom
-	if err := c.DB.Where("code = ?", input.Uom).First(&uomModel).Error; err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Uom not found"})
-	}
-
 	userID := int(ctx.Locals("userID").(float64))
-
-	if err := c.DB.Model(&models.Product{}).Where("id = ?", id).Updates(map[string]interface{}{
-		"item_code":         input.ItemCode,
-		"item_name":         input.ItemName,
-		"unit_model":        input.UnitModel,
-		"cbm":               input.CBM,
-		"gmc":               input.GMC,
-		"barcode":           input.GMC,
-		"group":             input.Group,
-		"category":          input.Category,
-		"width":             input.Width,
-		"length":            input.Length,
-		"height":            input.Height,
-		"weight":            input.Weight,
-		"color":             input.Color,
-		"qty_per_carton":    input.QtyPerCarton,
-		"has_serial":        input.Serial,
-		"has_waranty":       input.Waranty,
-		"has_adaptor":       input.Adaptor,
-		"manual_book":       input.ManualBook,
-		"uom":               input.Uom,
-		"owner_code":        input.OwnerCode,
-		"user_def1":         input.UserDef1,
-		"item_code2":        input.ItemCode2,
-		"item_code3":        input.ItemCode3,
-		"pcs_pe_box":        input.PcsPeBox,
-		"pcs_per_dozen":     input.PcsPerDozen,
-		"pcs_per_set":       input.PcsPerSet,
-		"pcs_per_pack":      input.PcsPerPack,
-		"pcs_per_case":      input.PcsPerCase,
-		"pcs_per_gross":     input.PcsPerGross,
-		"cbm_per_carton":    input.CbmPerCarton,
-		"cbm_per_pcs":       input.CbmPerPcs,
-		"tonage_per_carton": input.TonagePerCarton,
-		"tonage_per_pcs":    input.TonagePerPcs,
-		"updated_at":        time.Now(),
-		"updated_by":        userID,
-	}).Error; err != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-	}
-
-	// Upsert UomConversion for base UOM
-	// var uomConversion models.UomConversion
-	// c.DB.Where("item_code = ? AND is_base = ?", product.ItemCode, true).First(&uomConversion)
-	// if uomConversion.ID != 0 {
-	// 	c.DB.Model(&models.UomConversion{}).
-	// 		Where("id = ?", uomConversion.ID).
-	// 		Updates(map[string]interface{}{
-	// 			"ean":             input.GMC,
-	// 			"from_uom":        input.Uom,
-	// 			"to_uom":          input.Uom,
-	// 			"updated_at":      time.Now(),
-	// 			"updated_by":      userID,
-	// 			"conversion_rate": 1,
-	// 		})
-	// } else {
-	// 	newConv := models.UomConversion{
-	// 		ItemID:         product.ID,
-	// 		ItemCode:       product.ItemCode,
-	// 		Ean:            input.GMC,
-	// 		FromUom:        input.Uom,
-	// 		ToUom:          input.Uom,
-	// 		ConversionRate: 1,
-	// 		IsBase:         true,
-	// 		CreatedBy:      userID,
-	// 		UpdatedBy:      userID,
-	// 	}
-	// 	c.DB.Create(&newConv)
-	// }
-
-	var uomConversion models.UomConversion
-	c.DB.Where("item_code = ? AND ean = ?", product.ItemCode, input.GMC).First(&uomConversion)
-	if uomConversion.ID == 0 {
-		newConv := models.UomConversion{
-			ItemID:         product.ID,
-			ItemCode:       product.ItemCode,
-			Ean:            input.GMC,
-			FromUom:        input.Uom,
-			ToUom:          input.Uom,
-			ConversionRate: 1,
-			IsBase:         true,
-			CreatedBy:      userID,
-			UpdatedBy:      userID,
+	var updated models.Product
+	err = c.DB.Transaction(func(tx *gorm.DB) error {
+		var product models.Product
+		if err := tx.First(&product, id).Error; err != nil {
+			return err
 		}
-		c.DB.Create(&newConv)
-	}
+		if input.ItemCode != product.ItemCode {
+			var duplicate int64
+			if err := tx.Model(&models.Product{}).Where("item_code = ? AND id <> ?", input.ItemCode, id).Count(&duplicate).Error; err != nil {
+				return err
+			}
+			if duplicate > 0 {
+				return fmt.Errorf("Item code already exists")
+			}
+		}
+		var owner models.Owner
+		if err := tx.Where("code = ?", input.OwnerCode).First(&owner).Error; err != nil {
+			return fmt.Errorf("Owner code '%s' not found", input.OwnerCode)
+		}
+		var uom models.Uom
+		if err := tx.Where("code = ?", input.Uom).First(&uom).Error; err != nil {
+			return fmt.Errorf("UOM '%s' not found", input.Uom)
+		}
 
-	// Update semua inventory dengan ean baru jika ean diubah tapi yang stock available > 0
-	if input.GMC != product.GMC {
-		c.DB.Model(&models.Inventory{}).Where("item_code = ? AND qty_available > 0", product.ItemCode).Updates(map[string]interface{}{
-			"barcode": input.GMC,
-		})
+		// Completed inbound history prevents changing the product identity/base UOM,
+		// but it must not prevent changing the current master EAN (GMC).
+		identityChanged := input.ItemCode != product.ItemCode || input.Uom != product.Uom
+		if identityChanged {
+			var inboundDetails []models.InboundDetail
+			if err := tx.Where("item_id = ?", id).Find(&inboundDetails).Error; err != nil {
+				return err
+			}
+			if len(inboundDetails) > 0 {
+				inboundNos := make([]string, 0, len(inboundDetails))
+				for _, d := range inboundDetails {
+					inboundNos = append(inboundNos, d.InboundNo)
+				}
+				var completeCount int64
+				if err := tx.Model(&models.InboundHeader{}).Where("inbound_no IN ? AND status = ?", inboundNos, "complete").Count(&completeCount).Error; err != nil {
+					return err
+				}
+				if completeCount > 0 {
+					return fmt.Errorf("Item has completed inbound transactions; Item Code and base UOM cannot be changed")
+				}
+			}
+		}
+		if input.GMC != product.GMC {
+			// Update only inbound details whose headers are not complete. Completed
+			// inbound rows retain the barcode captured when the transaction finished.
+			if err := updateNonCompletedInboundBarcodes(tx, product.ID, input.GMC); err != nil {
+				return fmt.Errorf("update non-completed inbound barcode: %w", err)
+			}
+		}
+		newProduct := productFromInput(input, userID)
+		if input.EANCarton == nil {
+			newProduct.EANCarton = product.EANCarton
+		}
+		if input.EANGross == nil {
+			newProduct.EANGross = product.EANGross
+		}
+		if input.EANBox == nil {
+			newProduct.EANBox = product.EANBox
+		}
+		if input.EANDozen == nil {
+			newProduct.EANDozen = product.EANDozen
+		}
+		if input.EANCase == nil {
+			newProduct.EANCase = product.EANCase
+		}
+		if input.EANSet == nil {
+			newProduct.EANSet = product.EANSet
+		}
+		if input.EANPack == nil {
+			newProduct.EANPack = product.EANPack
+		}
+		newProduct.CBM = calculateCBM(input.Width, input.Length, input.Height)
+		if input.ItemCode != product.ItemCode {
+			var oldConversions []models.UomConversion
+			if err := tx.Where("item_code = ?", product.ItemCode).Find(&oldConversions).Error; err != nil {
+				return err
+			}
+			for _, conv := range oldConversions {
+				if conv.IsLocked {
+					return fmt.Errorf("Item Code cannot be changed because UOM conversion %s is locked", conv.FromUom)
+				}
+			}
+			if err := tx.Model(&models.UomConversion{}).Where("item_code = ?", product.ItemCode).Updates(map[string]interface{}{"item_code": input.ItemCode, "item_id": product.ID, "updated_at": time.Now(), "updated_by": userID}).Error; err != nil {
+				return err
+			}
+		}
+		newProduct.ID = product.ID
+		newProduct.ProductNumber = product.ProductNumber
+		newProduct.CreatedAt = product.CreatedAt
+		newProduct.CreatedBy = product.CreatedBy
+		updates := productUpdateMap(newProduct, userID)
+		if err := tx.Model(&models.Product{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+			return err
+		}
+		newProduct.ID = product.ID
+		if err := syncProductUOMConversions(tx, &newProduct, userID); err != nil {
+			return err
+		}
+		if input.GMC != product.GMC {
+			if err := tx.Model(&models.Inventory{}).Where("item_code = ? AND qty_available > 0", product.ItemCode).Update("barcode", input.GMC).Error; err != nil {
+				return err
+			}
+		}
+		if err := tx.First(&updated, id).Error; err != nil {
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Product not found"})
+		}
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-
-	// Return updated product
-	c.DB.First(&product, id)
-	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"success": true, "message": "Product updated successfully", "data": product})
+	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"success": true, "message": "Product updated successfully", "data": updated})
 }
 
 func (c *ProductController) GetAllProducts(ctx *fiber.Ctx) error {
@@ -383,14 +299,6 @@ type ProductWithStock struct {
 
 func (c *ProductController) GetAllProductsWithStock(ctx *fiber.Ctx) error {
 	var products []ProductWithStock
-	// query := c.DB.Table("products").
-	// 	Select(`products.*, COALESCE((
-	// 		SELECT SUM(inventories.qty_available)
-	// 		FROM inventories
-	// 		WHERE inventories.item_id = products.id
-	// 		AND inventories.deleted_at IS NULL
-	// 	), 0) as qty_available`).
-	// 	Order("products.item_code ASC")
 
 	query := c.DB.Table("products").
 		Select(`products.*, 0 as qty_available`).
@@ -454,6 +362,8 @@ func (c *ProductController) DeleteProduct(ctx *fiber.Ctx) error {
 type ExcelUploadResult struct {
 	TotalRows     int      `json:"total_rows"`
 	SuccessCount  int      `json:"success_count"`
+	InsertedCount int      `json:"inserted_count"`
+	UpdatedCount  int      `json:"updated_count"`
 	SkippedCount  int      `json:"skipped_count"`
 	ErrorCount    int      `json:"error_count"`
 	SkippedItems  []string `json:"skipped_items"`
@@ -465,210 +375,264 @@ func (c *ProductController) CreateProductFromExcelFile(ctx *fiber.Ctx) error {
 	if err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "File is required"})
 	}
-
-	if !strings.HasSuffix(strings.ToLower(file.Filename), ".xlsx") &&
-		!strings.HasSuffix(strings.ToLower(file.Filename), ".xls") {
+	if !strings.HasSuffix(strings.ToLower(file.Filename), ".xlsx") && !strings.HasSuffix(strings.ToLower(file.Filename), ".xls") {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "Only Excel files (.xlsx, .xls) are allowed"})
 	}
-
-	fileContent, err := file.Open()
+	stream, err := file.Open()
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "error": "Failed to open file"})
 	}
-	defer fileContent.Close()
+	defer stream.Close()
 
-	f, err := excelize.OpenReader(fileContent)
+	f, err := excelize.OpenReader(stream)
 	if err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "Failed to read Excel file"})
 	}
 	defer f.Close()
 
-	sheets := f.GetSheetList()
-	if len(sheets) == 0 {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "No sheets found in Excel file"})
+	// Always target the Product master sheet explicitly. Do not depend on tab order.
+	sheetName := ""
+	for _, name := range f.GetSheetList() {
+		if strings.EqualFold(strings.TrimSpace(name), "Products") {
+			sheetName = name
+			break
+		}
+	}
+	if sheetName == "" {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "Sheet 'Products' was not found in the uploaded workbook"})
 	}
 
-	rows, err := f.GetRows(sheets[0])
+	rows, err := f.GetRows(sheetName)
 	if err != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "error": "Failed to read rows"})
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "Failed to read sheet 'Products'"})
 	}
-
 	if len(rows) < 2 {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "Excel file must contain header and at least one data row"})
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "Sheet 'Products' must contain a header and at least one data row"})
+	}
+	if len(rows[0]) < 17 || !strings.EqualFold(strings.TrimSpace(rows[0][0]), "ITEM_CODE") || !strings.EqualFold(strings.TrimSpace(rows[0][6]), "EAN") {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "Invalid Products sheet header. Expected ITEM_CODE in column A and EAN in column G, with the existing Product column order."})
 	}
 
-	result := ExcelUploadResult{
-		TotalRows:     len(rows) - 1,
-		SkippedItems:  []string{},
-		ErrorMessages: []string{},
-	}
-
+	result := ExcelUploadResult{TotalRows: len(rows) - 1, SkippedItems: []string{}, ErrorMessages: []string{}}
 	userID := int(ctx.Locals("userID").(float64))
+	seen := map[string]int{}
 
+	// One transaction covers the upload. Each row uses GORM's nested Transaction,
+	// which creates a savepoint instead of attempting an unsupported nested Begin().
 	tx := c.DB.Begin()
+	if tx.Error != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "error": tx.Error.Error()})
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			tx.Rollback()
+			panic(r)
 		}
 	}()
 
-	// Column order matches the Excel import template. The first 17 columns are the
-	// original format; columns 18-29 contain additional fields, with qty_per_carton
-	// appended at index 29 to preserve compatibility with previously issued templates.
 	for i, row := range rows[1:] {
 		rowNum := i + 2
-
-		if len(row) == 0 || strings.TrimSpace(row[0]) == "" {
-			continue
-		}
-
-		if len(row) < 17 {
-			result.ErrorCount++
-			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: Insufficient columns (need at least 17)", rowNum))
-			continue
-		}
-
-		// Additional columns are optional for backward compatibility with the old 17-column template.
-		cell := func(index int) string {
-			if index < 0 || index >= len(row) {
+		cell := func(idx int) string {
+			if idx < 0 || idx >= len(row) {
 				return ""
 			}
-			return strings.TrimSpace(row[index])
+			return strings.TrimSpace(row[idx])
 		}
-
-		itemCode := strings.ToUpper(strings.TrimSpace(row[0]))
-		itemName := strings.TrimSpace(row[1])
-		unitModel := strings.TrimSpace(row[2])
-		width := parseFloat(row[3])
-		length := parseFloat(row[4])
-		height := parseFloat(row[5])
-		cbm := calculateCBM(width, length, height)
-		gmc := strings.ToUpper(strings.TrimSpace(row[6]))
-		weight := parseFloat(row[7])
-		color := strings.TrimSpace(row[8])
-		group := strings.TrimSpace(row[9])
-		category := strings.TrimSpace(row[10])
-		serial := strings.ToUpper(strings.TrimSpace(row[11]))
-		warranty := strings.ToUpper(strings.TrimSpace(row[12]))
-		adaptor := strings.ToUpper(strings.TrimSpace(row[13]))
-		manualBook := strings.ToUpper(strings.TrimSpace(row[14]))
-		uom := strings.ToUpper(strings.TrimSpace(row[15]))
-		ownerCode := strings.ToUpper(strings.TrimSpace(row[16]))
-
-		itemCode2 := strings.ToUpper(cell(17))
-		itemCode3 := strings.ToUpper(cell(18))
-		pcsPerBox := parseInt(cell(19))
-		pcsPerDozen := parseInt(cell(20))
-		pcsPerSet := parseInt(cell(21))
-		pcsPerPack := parseInt(cell(22))
-		pcsPerCase := parseInt(cell(23))
-		pcsPerGross := parseInt(cell(24))
-		cbmPerCarton := parseFloat(cell(25))
-		cbmPerPcs := parseFloat(cell(26))
-		tonagePerCarton := parseFloat(cell(27))
-		tonagePerPcs := parseFloat(cell(28))
-		qtyPerCarton := parseInt(cell(29))
-
-		if itemCode == "" || itemName == "" || gmc == "" || serial == "" ||
-			warranty == "" || adaptor == "" || manualBook == "" || uom == "" || ownerCode == "" {
-			result.ErrorCount++
-			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: Missing required fields", rowNum))
+		if len(row) == 0 || cell(0) == "" {
 			continue
 		}
 
-		// Skip duplicates
+		itemCode := strings.ToUpper(cell(0))
+		if first, ok := seen[itemCode]; ok {
+			result.ErrorCount++
+			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: duplicate ITEM_CODE '%s' (first seen at row %d)", rowNum, itemCode, first))
+			continue
+		}
+		seen[itemCode] = rowNum
+
+		if len(rows[0]) < 17 {
+			result.ErrorCount++
+			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: insufficient columns (minimum 17)", rowNum))
+			continue
+		}
+
+		input := productInputStruct{
+			ItemCode: itemCode, ItemName: cell(1), UnitModel: cell(2), Width: parseFloat(cell(3)), Length: parseFloat(cell(4)), Height: parseFloat(cell(5)),
+			GMC: strings.ToUpper(cell(6)), Weight: parseFloat(cell(7)), Color: cell(8), Group: cell(9), Category: cell(10), Serial: strings.ToUpper(cell(11)),
+			Waranty: strings.ToUpper(cell(12)), Adaptor: strings.ToUpper(cell(13)), ManualBook: strings.ToUpper(cell(14)), Uom: strings.ToUpper(cell(15)), OwnerCode: strings.ToUpper(cell(16)),
+			ItemCode2: strings.ToUpper(cell(17)), ItemCode3: strings.ToUpper(cell(18)), PcsPeBox: parseInt(cell(19)), PcsPerDozen: parseInt(cell(20)), PcsPerSet: parseInt(cell(21)),
+			PcsPerPack: parseInt(cell(22)), PcsPerCase: parseInt(cell(23)), PcsPerGross: parseInt(cell(24)), CbmPerCarton: parseFloat(cell(25)), CbmPerPcs: parseFloat(cell(26)),
+			TonagePerCarton: parseFloat(cell(27)), TonagePerPcs: parseFloat(cell(28)), QtyPerCarton: parseInt(cell(29)),
+		}
+		// A current template has seven EAN columns (AE:AK). Empty cells deliberately
+		// clear the matching optional EAN; legacy templates preserve existing values.
+		if len(rows[0]) >= 37 {
+			input.EANCarton = stringPtr(strings.ToUpper(cell(30)))
+			input.EANGross = stringPtr(strings.ToUpper(cell(31)))
+			input.EANBox = stringPtr(strings.ToUpper(cell(32)))
+			input.EANDozen = stringPtr(strings.ToUpper(cell(33)))
+			input.EANCase = stringPtr(strings.ToUpper(cell(34)))
+			input.EANSet = stringPtr(strings.ToUpper(cell(35)))
+			input.EANPack = stringPtr(strings.ToUpper(cell(36)))
+		}
+
+		if input.ItemName == "" || input.GMC == "" || input.Serial == "" || input.Waranty == "" || input.Adaptor == "" || input.ManualBook == "" || input.Uom == "" || input.OwnerCode == "" {
+			result.ErrorCount++
+			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: missing required fields (GMC/EAN PCS cannot be blank)", rowNum))
+			continue
+		}
+
+		var owner models.Owner
+		if err := tx.Where("code = ?", input.OwnerCode).First(&owner).Error; err != nil {
+			result.ErrorCount++
+			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: owner '%s' not found", rowNum, input.OwnerCode))
+			continue
+		}
+		var uom models.Uom
+		if err := tx.Where("code = ?", input.Uom).First(&uom).Error; err != nil {
+			result.ErrorCount++
+			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: UOM '%s' not found", rowNum, input.Uom))
+			continue
+		}
+
+		input.CBM = calculateCBM(input.Width, input.Length, input.Height)
 		var existingProduct models.Product
-		if err := tx.Where("item_code = ?", itemCode).First(&existingProduct).Error; err == nil {
-			result.SkippedCount++
-			result.SkippedItems = append(result.SkippedItems, itemCode)
-			continue
-		}
+		findErr := tx.Where("item_code = ?", itemCode).First(&existingProduct).Error
+		isExisting := findErr == nil
 
-		// Validate owner
-		var ownerModel models.Owner
-		if err := tx.Where("code = ?", ownerCode).First(&ownerModel).Error; err != nil {
+		rowErr := tx.Transaction(func(rowTx *gorm.DB) error {
+			candidate := productFromInput(input, userID)
+			if isExisting {
+				product := existingProduct
+
+				// Old templates preserve fields that were not part of their schema.
+				if len(rows[0]) < 30 {
+					candidate.ItemCode2 = product.ItemCode2
+					candidate.ItemCode3 = product.ItemCode3
+					candidate.PcsPeBox = product.PcsPeBox
+					candidate.PcsPerDozen = product.PcsPerDozen
+					candidate.PcsPerSet = product.PcsPerSet
+					candidate.PcsPerPack = product.PcsPerPack
+					candidate.PcsPerCase = product.PcsPerCase
+					candidate.PcsPerGross = product.PcsPerGross
+					candidate.CbmPerCarton = product.CbmPerCarton
+					candidate.CbmPerPcs = product.CbmPerPcs
+					candidate.TonagePerCarton = product.TonagePerCarton
+					candidate.TonagePerPcs = product.TonagePerPcs
+					candidate.QtyPerCarton = product.QtyPerCarton
+				}
+				if input.EANCarton == nil {
+					candidate.EANCarton = product.EANCarton
+				}
+				if input.EANGross == nil {
+					candidate.EANGross = product.EANGross
+				}
+				if input.EANBox == nil {
+					candidate.EANBox = product.EANBox
+				}
+				if input.EANDozen == nil {
+					candidate.EANDozen = product.EANDozen
+				}
+				if input.EANCase == nil {
+					candidate.EANCase = product.EANCase
+				}
+				if input.EANSet == nil {
+					candidate.EANSet = product.EANSet
+				}
+				if input.EANPack == nil {
+					candidate.EANPack = product.EANPack
+				}
+
+				// Completed inbound history blocks Item Code/base UOM changes only.
+				// GMC is the current master EAN and can be changed independently.
+				if candidate.ItemCode != product.ItemCode || candidate.Uom != product.Uom {
+					var inboundDetails []models.InboundDetail
+					if err := rowTx.Where("item_id = ?", product.ID).Find(&inboundDetails).Error; err != nil {
+						return fmt.Errorf("inbound lookup: %w", err)
+					}
+					if len(inboundDetails) > 0 {
+						inboundNos := make([]string, 0, len(inboundDetails))
+						for _, d := range inboundDetails {
+							inboundNos = append(inboundNos, d.InboundNo)
+						}
+						var completeCount int64
+						if err := rowTx.Model(&models.InboundHeader{}).Where("inbound_no IN ? AND status = ?", inboundNos, "complete").Count(&completeCount).Error; err != nil {
+							return fmt.Errorf("completed inbound lookup: %w", err)
+						}
+						if completeCount > 0 {
+							return fmt.Errorf("completed inbound prevents changing item code/base UOM")
+						}
+					}
+				}
+
+				// Keep UOM conversion foreign keys coherent if ITEM_CODE is changed.
+				if candidate.ItemCode != product.ItemCode {
+					var oldConversions []models.UomConversion
+					if err := rowTx.Where("item_code = ?", product.ItemCode).Find(&oldConversions).Error; err != nil {
+						return fmt.Errorf("UOM conversion lookup: %w", err)
+					}
+					for _, conv := range oldConversions {
+						if conv.IsLocked {
+							return fmt.Errorf("ITEM_CODE cannot be changed because UOM conversion %s is locked", conv.FromUom)
+						}
+					}
+					if err := rowTx.Model(&models.UomConversion{}).Where("item_code = ?", product.ItemCode).Updates(map[string]interface{}{
+						"item_code": candidate.ItemCode, "item_id": product.ID, "updated_at": time.Now(), "updated_by": userID,
+					}).Error; err != nil {
+						return fmt.Errorf("rename UOM conversions: %w", err)
+					}
+				}
+
+				candidate.ID = product.ID
+				candidate.ProductNumber = product.ProductNumber
+				candidate.CreatedAt = product.CreatedAt
+				candidate.CreatedBy = product.CreatedBy
+				if err := rowTx.Model(&models.Product{}).Where("id = ?", product.ID).Updates(productUpdateMap(candidate, userID)).Error; err != nil {
+					return fmt.Errorf("update Product: %w", err)
+				}
+
+				if input.GMC != product.GMC {
+					// Preserve completed inbound barcode history; update only open/non-completed rows.
+					if err := updateNonCompletedInboundBarcodes(rowTx, product.ID, input.GMC); err != nil {
+						return fmt.Errorf("update non-completed inbound barcode: %w", err)
+					}
+					if err := rowTx.Model(&models.Inventory{}).Where("item_code = ? AND qty_available > 0", product.ItemCode).Update("barcode", input.GMC).Error; err != nil {
+						return fmt.Errorf("update inventory barcode: %w", err)
+					}
+				}
+			} else if errors.Is(findErr, gorm.ErrRecordNotFound) {
+				if err := rowTx.Create(&candidate).Error; err != nil {
+					return fmt.Errorf("create Product: %w", err)
+				}
+			} else {
+				return fmt.Errorf("lookup Product: %w", findErr)
+			}
+
+			if err := syncProductUOMConversions(rowTx, &candidate, userID); err != nil {
+				return fmt.Errorf("UOM conversion: %w", err)
+			}
+			return nil
+		})
+		if rowErr != nil {
 			result.ErrorCount++
-			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: Owner code '%s' not found", rowNum, ownerCode))
+			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: %s", rowNum, rowErr.Error()))
 			continue
 		}
 
-		// Validate UOM
-		var uomModel models.Uom
-		if err := tx.Where("code = ?", uom).First(&uomModel).Error; err != nil {
-			result.ErrorCount++
-			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: UOM '%s' not found", rowNum, uom))
-			continue
+		if isExisting {
+			result.UpdatedCount++
+		} else {
+			result.InsertedCount++
 		}
-
-		product := models.Product{
-			ItemCode:        itemCode,
-			ItemName:        itemName,
-			UnitModel:       unitModel,
-			CBM:             cbm,
-			Barcode:         gmc,
-			GMC:             gmc,
-			Width:           width,
-			Length:          length,
-			Height:          height,
-			Weight:          weight,
-			Color:           color,
-			Group:           group,
-			Category:        category,
-			HasSerial:       serial,
-			HasWaranty:      warranty,
-			HasAdaptor:      adaptor,
-			ManualBook:      manualBook,
-			Uom:             uom,
-			OwnerCode:       ownerCode,
-			QtyPerCarton:    qtyPerCarton,
-			ItemCode2:       itemCode2,
-			ItemCode3:       itemCode3,
-			PcsPeBox:        pcsPerBox,
-			PcsPerDozen:     pcsPerDozen,
-			PcsPerSet:       pcsPerSet,
-			PcsPerPack:      pcsPerPack,
-			PcsPerCase:      pcsPerCase,
-			PcsPerGross:     pcsPerGross,
-			CbmPerCarton:    cbmPerCarton,
-			CbmPerPcs:       cbmPerPcs,
-			TonagePerCarton: tonagePerCarton,
-			TonagePerPcs:    tonagePerPcs,
-			CreatedBy:       userID,
-		}
-
-		if err := tx.Create(&product).Error; err != nil {
-			result.ErrorCount++
-			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: Failed to create product - %s", rowNum, err.Error()))
-			continue
-		}
-
-		uomConversion := models.UomConversion{
-			ItemID:         product.ID,
-			ItemCode:       product.ItemCode,
-			Ean:            gmc,
-			FromUom:        uom,
-			ToUom:          uom,
-			IsBase:         true,
-			ConversionRate: 1,
-			CreatedBy:      userID,
-		}
-
-		if err := tx.Create(&uomConversion).Error; err != nil {
-			result.ErrorCount++
-			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: Failed to create UOM conversion - %s", rowNum, err.Error()))
-			continue
-		}
-
 		result.SuccessCount++
 	}
 
 	if err := tx.Commit().Error; err != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "error": "Failed to commit transaction"})
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "error": "Failed to commit upload transaction: " + err.Error()})
 	}
-
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
 		"success": true,
-		"message": fmt.Sprintf("Upload completed: %d success, %d skipped, %d errors", result.SuccessCount, result.SkippedCount, result.ErrorCount),
+		"message": fmt.Sprintf("Upload completed: %d inserted, %d updated, %d skipped, %d errors", result.InsertedCount, result.UpdatedCount, result.SkippedCount, result.ErrorCount),
 		"data":    result,
 	})
 }
@@ -728,7 +692,7 @@ func (c *ProductController) ExportProduct(ctx *fiber.Ctx) error {
 		query = query.Where("owner_code IN ?", req.OwnerCodes)
 	}
 
-	if err := query.Order("created_at DESC").Find(&products).Error; err != nil {
+	if err := query.Order("item_code ASC").Find(&products).Error; err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to fetch products", "error": err.Error()})
 	}
 
@@ -745,4 +709,158 @@ func (c *ProductController) GetOwnerCodes(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to fetch owner codes"})
 	}
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"success": true, "message": "Owner codes retrieved successfully", "data": ownerCodes})
+}
+
+// updateNonCompletedInboundBarcodes updates the current barcode only on inbound
+// details whose parent inbound header is not complete. Completed inbound details
+// are intentionally immutable so they retain the barcode captured historically.
+func updateNonCompletedInboundBarcodes(tx *gorm.DB, itemID uint, barcode string) error {
+	var inboundNos []string
+	if err := tx.Model(&models.InboundDetail{}).
+		Where("item_id = ?", itemID).
+		Distinct().
+		Pluck("inbound_no", &inboundNos).Error; err != nil {
+		return err
+	}
+	if len(inboundNos) == 0 {
+		return nil
+	}
+
+	var nonCompletedInboundNos []string
+	if err := tx.Model(&models.InboundHeader{}).
+		Where("inbound_no IN ? AND status <> ?", inboundNos, "complete").
+		Distinct().
+		Pluck("inbound_no", &nonCompletedInboundNos).Error; err != nil {
+		return err
+	}
+	if len(nonCompletedInboundNos) == 0 {
+		return nil
+	}
+
+	return tx.Model(&models.InboundDetail{}).
+		Where("item_id = ? AND inbound_no IN ?", itemID, nonCompletedInboundNos).
+		Update("barcode", barcode).Error
+}
+
+func stringPtr(v string) *string { return &v }
+func stringValue(v *string) string {
+	if v == nil {
+		return ""
+	}
+	return *v
+}
+
+// productFromInput maps the public API payload to the persisted Product model.
+func productFromInput(in productInputStruct, userID int) models.Product {
+	return models.Product{
+		ItemCode: in.ItemCode, ItemName: in.ItemName, UnitModel: in.UnitModel, CBM: in.CBM, Barcode: in.GMC, GMC: in.GMC,
+		EANCarton: stringValue(in.EANCarton), EANGross: stringValue(in.EANGross), EANBox: stringValue(in.EANBox), EANDozen: stringValue(in.EANDozen), EANCase: stringValue(in.EANCase), EANSet: stringValue(in.EANSet), EANPack: stringValue(in.EANPack),
+		Width: in.Width, Length: in.Length, Height: in.Height, Weight: in.Weight, Color: in.Color, Group: in.Group, QtyPerCarton: in.QtyPerCarton,
+		Category: in.Category, HasSerial: in.Serial, HasWaranty: in.Waranty, HasAdaptor: in.Adaptor, ManualBook: in.ManualBook, Uom: in.Uom, OwnerCode: in.OwnerCode,
+		UserDef1: in.UserDef1, ItemCode2: in.ItemCode2, ItemCode3: in.ItemCode3, PcsPeBox: in.PcsPeBox, PcsPerDozen: in.PcsPerDozen,
+		PcsPerSet: in.PcsPerSet, PcsPerPack: in.PcsPerPack, PcsPerCase: in.PcsPerCase, PcsPerGross: in.PcsPerGross,
+		CbmPerCarton: in.CbmPerCarton, CbmPerPcs: in.CbmPerPcs, TonagePerCarton: in.TonagePerCarton, TonagePerPcs: in.TonagePerPcs, CreatedBy: userID,
+	}
+}
+
+func productUpdateMap(p models.Product, userID int) map[string]interface{} {
+	return map[string]interface{}{
+		"item_code": p.ItemCode, "item_name": p.ItemName, "unit_model": p.UnitModel, "cbm": p.CBM, "gmc": p.GMC, "barcode": p.GMC,
+		"ean_carton": p.EANCarton, "ean_gross": p.EANGross, "ean_box": p.EANBox, "ean_dozen": p.EANDozen, "ean_case": p.EANCase, "ean_set": p.EANSet, "ean_pack": p.EANPack,
+		"group": p.Group, "category": p.Category, "width": p.Width, "length": p.Length, "height": p.Height, "weight": p.Weight, "color": p.Color,
+		"qty_per_carton": p.QtyPerCarton, "has_serial": p.HasSerial, "has_waranty": p.HasWaranty, "has_adaptor": p.HasAdaptor, "manual_book": p.ManualBook,
+		"uom": p.Uom, "owner_code": p.OwnerCode, "user_def1": p.UserDef1, "item_code2": p.ItemCode2, "item_code3": p.ItemCode3,
+		"pcs_pe_box": p.PcsPeBox, "pcs_per_dozen": p.PcsPerDozen, "pcs_per_set": p.PcsPerSet, "pcs_per_pack": p.PcsPerPack, "pcs_per_case": p.PcsPerCase, "pcs_per_gross": p.PcsPerGross,
+		"cbm_per_carton": p.CbmPerCarton, "cbm_per_pcs": p.CbmPerPcs, "tonage_per_carton": p.TonagePerCarton, "tonage_per_pcs": p.TonagePerPcs,
+		"updated_at": time.Now(), "updated_by": userID,
+	}
+}
+
+// Synchronize the base and package barcodes. Package conversion rates are always
+// expressed as the number of PCS in one package UOM.
+func syncProductUOMConversions(tx *gorm.DB, p *models.Product, userID int) error {
+	type conversionSpec struct {
+		uom, ean string
+		rate     float64
+		base     bool
+	}
+	specs := []conversionSpec{
+		{p.Uom, p.GMC, 1, true},
+		{"CARTON", p.EANCarton, float64(p.QtyPerCarton), false},
+		{"GROSS", p.EANGross, float64(p.PcsPerGross), false},
+		{"BOX", p.EANBox, float64(p.PcsPeBox), false},
+		{"DOZEN", p.EANDozen, float64(p.PcsPerDozen), false},
+		{"CASE", p.EANCase, float64(p.PcsPerCase), false},
+		{"SET", p.EANSet, float64(p.PcsPerSet), false},
+		{"PACK", p.EANPack, float64(p.PcsPerPack), false},
+	}
+	for _, spec := range specs {
+		if spec.uom == "" {
+			return fmt.Errorf("UOM code is empty")
+		}
+		toUOM := "PCS"
+		if spec.base {
+			toUOM = p.Uom
+		}
+		if strings.TrimSpace(spec.ean) == "" {
+			var old []models.UomConversion
+			if err := tx.Where("item_code = ? AND from_uom = ? AND to_uom = ?", p.ItemCode, spec.uom, toUOM).Find(&old).Error; err != nil {
+				return err
+			}
+			for _, v := range old {
+				if v.IsLocked {
+					return fmt.Errorf("UOM conversion %s is locked; cannot clear its EAN", spec.uom)
+				}
+				if err := tx.Delete(&v).Error; err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if spec.rate <= 0 {
+			return fmt.Errorf("EAN for %s is set but its PCS conversion quantity must be greater than zero", spec.uom)
+		}
+		var uom models.Uom
+		if err := tx.Where("code = ?", spec.uom).First(&uom).Error; err != nil {
+			return fmt.Errorf("UOM '%s' not found", spec.uom)
+		}
+		if !spec.base {
+			var pcs models.Uom
+			if err := tx.Where("code = ?", "PCS").First(&pcs).Error; err != nil {
+				return fmt.Errorf("UOM 'PCS' not found")
+			}
+		}
+		var duplicate models.UomConversion
+		err := tx.Where("item_code = ? AND ean = ? AND id <> ?", p.ItemCode, spec.ean, 0).First(&duplicate).Error
+		if err == nil && duplicate.FromUom != spec.uom {
+			return fmt.Errorf("EAN '%s' is already assigned to UOM '%s'", spec.ean, duplicate.FromUom)
+		}
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		var existing []models.UomConversion
+		if err := tx.Where("item_code = ? AND from_uom = ? AND to_uom = ?", p.ItemCode, spec.uom, toUOM).Find(&existing).Error; err != nil {
+			return err
+		}
+		if len(existing) > 1 {
+			return fmt.Errorf("multiple conversion records exist for %s; resolve duplicates before saving Product", spec.uom)
+		}
+		if len(existing) == 1 {
+			v := existing[0]
+			if v.IsLocked && (v.Ean != spec.ean || v.ConversionRate != spec.rate || v.IsBase != spec.base) {
+				return fmt.Errorf("UOM conversion %s is locked and differs from Product master", spec.uom)
+			}
+			if !v.IsLocked {
+				if err := tx.Model(&v).Updates(map[string]interface{}{"item_id": p.ID, "ean": spec.ean, "conversion_rate": spec.rate, "is_base": spec.base, "updated_at": time.Now(), "updated_by": userID}).Error; err != nil {
+					return err
+				}
+			}
+		} else {
+			v := models.UomConversion{ItemID: p.ID, ItemCode: p.ItemCode, Ean: spec.ean, FromUom: spec.uom, ToUom: toUOM, ConversionRate: spec.rate, IsBase: spec.base, CreatedBy: userID, UpdatedBy: userID, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+			if err := tx.Create(&v).Error; err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
