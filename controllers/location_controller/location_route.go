@@ -9,13 +9,12 @@ import (
 )
 
 func SetupLocationRoutes(app *fiber.App) {
-	// Group endpoint with prefix and auth middleware
 	api := app.Group(config.MAIN_ROUTES+"/locations", middleware.AuthMiddleware)
 	locationController := &LocationController{}
 	api.Use(database.InjectDBMiddleware(locationController))
 
-	// Register endpoints
 	api.Post("/upload-excel", locationController.CreateLocationFromExcel)
+	api.Get("/export-excel", locationController.ExportLocationsToExcel)
 	api.Post("/", locationController.CreateLocation)
 	api.Get("/", locationController.GetAllLocations)
 	api.Get("/rows", locationController.GetDistinctRows)

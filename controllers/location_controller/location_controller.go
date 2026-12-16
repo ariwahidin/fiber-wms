@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fiber-app/models"
 	"fmt"
-	"log"
 	"strconv"
 	"strings"
 
@@ -225,8 +224,11 @@ type ExcelLocationUploadResponse struct {
 	Message          string            `json:"message"`
 	TotalRows        int               `json:"total_rows"`
 	SuccessCount     int               `json:"success_count"`
+	CreatedCount     int               `json:"created_count"`
+	UpdatedCount     int               `json:"updated_count"`
 	FailedCount      int               `json:"failed_count"`
 	CreatedLocations []string          `json:"created_locations,omitempty"`
+	UpdatedLocations []string          `json:"updated_locations,omitempty"`
 	Errors           []ExcelRowError   `json:"errors,omitempty"`
 	ValidationErrors []ValidationError `json:"validation_errors,omitempty"`
 }
@@ -235,474 +237,368 @@ type ExcelLocationDetail struct {
 	LocationCode string
 	WhsCode      string
 	OwnerCode    string
+	IsActive     bool
+	IsPickable   bool
 	Row          int
 }
 
+// Upload Excel melakukan upsert berdasarkan Location Code.
+// Location yang belum ada dibuat; yang sudah ada diperbarui.
 func (lc *LocationController) CreateLocationFromExcel(ctx *fiber.Ctx) error {
-	// Parse uploaded file
 	file, err := ctx.FormFile("file")
 	if err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success: false,
-			Message: "No file uploaded or invalid file",
-			Errors: []ExcelRowError{
-				{Row: 0, Message: "File Error", Detail: err.Error()},
-			},
+			Success: false, Message: "No file uploaded or invalid file",
+			Errors: []ExcelRowError{{Row: 0, Message: "File Error", Detail: err.Error()}},
 		})
 	}
 
-	// Validate file extension
-	if !strings.HasSuffix(strings.ToLower(file.Filename), ".xlsx") &&
-		!strings.HasSuffix(strings.ToLower(file.Filename), ".xls") {
+	// excelize membaca format .xlsx; jangan mengiklankan dukungan .xls yang tidak dapat diproses.
+	if !strings.HasSuffix(strings.ToLower(file.Filename), ".xlsx") {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success: false,
-			Message: "Invalid file format. Only .xlsx and .xls files are allowed",
+			Success: false, Message: "Invalid file format. Only .xlsx files are allowed",
 		})
 	}
-
-	// Validate file size (max 10MB)
 	if file.Size > 10*1024*1024 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success: false,
-			Message: "File size exceeds maximum limit of 10MB",
+			Success: false, Message: "File size exceeds maximum limit of 10MB",
 		})
 	}
 
-	// Open uploaded file
-	fileHeader, err := file.Open()
+	fh, err := file.Open()
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(ExcelLocationUploadResponse{
-			Success: false,
-			Message: "Failed to open uploaded file",
-			Errors: []ExcelRowError{
-				{Row: 0, Message: "File Processing Error", Detail: err.Error()},
-			},
+			Success: false, Message: "Failed to open uploaded file",
+			Errors: []ExcelRowError{{Row: 0, Message: "File Processing Error", Detail: err.Error()}},
 		})
 	}
-	defer fileHeader.Close()
+	defer fh.Close()
 
-	// Read Excel file
-	excelFile, err := excelize.OpenReader(fileHeader)
+	xl, err := excelize.OpenReader(fh)
 	if err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success: false,
-			Message: "Failed to read Excel file. Please ensure the file is not corrupted",
-			Errors: []ExcelRowError{
-				{Row: 0, Message: "Excel Read Error", Detail: err.Error()},
-			},
+			Success: false, Message: "Failed to read Excel file",
+			Errors: []ExcelRowError{{Row: 0, Message: "Excel Read Error", Detail: err.Error()}},
 		})
 	}
-	defer excelFile.Close()
+	defer xl.Close()
 
-	// Get first sheet
-	sheets := excelFile.GetSheetList()
+	sheets := xl.GetSheetList()
 	if len(sheets) == 0 {
-		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success: false,
-			Message: "Excel file contains no sheets",
-		})
+		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{Success: false, Message: "Excel file contains no sheets"})
 	}
-
-	sheetName := sheets[0]
-	rows, err := excelFile.GetRows(sheetName)
+	rows, err := xl.GetRows(sheets[0])
 	if err != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(ExcelLocationUploadResponse{
-			Success: false,
-			Message: "Failed to read rows from Excel",
-			Errors: []ExcelRowError{
-				{Row: 0, Message: "Sheet Read Error", Detail: err.Error()},
-			},
-		})
+		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{Success: false, Message: "Failed to read rows from Excel"})
 	}
-
 	if len(rows) < 2 {
-		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success: false,
-			Message: "Excel file must contain at least header row and one data row",
-		})
+		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{Success: false, Message: "Excel file must contain a header row and at least one data row"})
 	}
 
-	// Get user ID
-	userID := int(ctx.Locals("userID").(float64))
-
-	// Parse detail rows
-	details, validationErrors := lc.parseLocationDetailsFromExcel(rows)
+	details, validationErrors := parseLocationDetailsFromExcel(rows)
 	if len(validationErrors) > 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success:          false,
-			Message:          fmt.Sprintf("Validation failed with %d errors", len(validationErrors)),
-			ValidationErrors: validationErrors,
-			TotalRows:        len(rows) - 1,
+			Success: false, Message: fmt.Sprintf("Validation failed with %d errors", len(validationErrors)),
+			TotalRows: len(rows) - 1, ValidationErrors: validationErrors,
 		})
 	}
-
-	if len(details) < 1 {
+	if len(details) == 0 {
+		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{Success: false, Message: "No valid locations found in Excel file", TotalRows: len(rows) - 1})
+	}
+	if errs := lc.checkDuplicateLocations(details); len(errs) > 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success:   false,
-			Message:   "No valid locations found in Excel file",
-			TotalRows: len(rows) - 1,
+			Success: false, Message: "Duplicate location codes found in Excel file", TotalRows: len(details), ValidationErrors: errs,
 		})
 	}
 
-	// Check for duplicate location codes in Excel
-	duplicateErrors := lc.checkDuplicateLocations(details)
-	if len(duplicateErrors) > 0 {
-		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success:          false,
-			Message:          "Duplicate location codes found in Excel file",
-			ValidationErrors: duplicateErrors,
-			TotalRows:        len(rows) - 1,
-		})
+	userIDValue := ctx.Locals("userID")
+	userID, ok := userIDValue.(float64)
+	if !ok {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"success": false, "message": "Invalid user session"})
 	}
+	uid := int(userID)
 
-	// Start transaction
 	tx := lc.DB.Begin()
-	defer func() {
-		if r := recover(); r != nil {
-			tx.Rollback()
-			log.Printf("Panic recovered in CreateLocationFromExcel: %v", r)
-		}
-	}()
-
-	// Validate all warehouses exist
-	warehouseValidationErrors := lc.validateWarehouses(tx, details)
-	if len(warehouseValidationErrors) > 0 {
+	if tx.Error != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(ExcelLocationUploadResponse{Success: false, Message: "Failed to start database transaction", Errors: []ExcelRowError{{Row: 0, Message: "Transaction Error", Detail: tx.Error.Error()}}})
+	}
+	rollback := func(status int, response ExcelLocationUploadResponse) error {
 		tx.Rollback()
-		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success:          false,
-			Message:          "Warehouse validation failed",
-			ValidationErrors: warehouseValidationErrors,
-			TotalRows:        len(details),
-		})
+		return ctx.Status(status).JSON(response)
 	}
 
-	// Check existing locations in database
-	existingErrors := lc.checkExistingLocations(tx, details)
-	if len(existingErrors) > 0 {
-		tx.Rollback()
-		return ctx.Status(fiber.StatusBadRequest).JSON(ExcelLocationUploadResponse{
-			Success:          false,
-			Message:          "Some locations already exist in database",
-			ValidationErrors: existingErrors,
-			TotalRows:        len(details),
-		})
+	if errs := lc.validateWarehouses(tx, details); len(errs) > 0 {
+		return rollback(fiber.StatusBadRequest, ExcelLocationUploadResponse{Success: false, Message: "Warehouse validation failed", TotalRows: len(details), ValidationErrors: errs})
+	}
+	if errs := lc.validateOwners(tx, details); len(errs) > 0 {
+		return rollback(fiber.StatusBadRequest, ExcelLocationUploadResponse{Success: false, Message: "Owner validation failed", TotalRows: len(details), ValidationErrors: errs})
 	}
 
-	var createdLocations []string
-	successCount := 0
-
-	// Create locations
-	for _, detail := range details {
-		// Parse location code (format: YMK49B102)
-		// Example: YMK49B102
-		// Row: YMK (positions 0-2)
-		// Bay: 49 (positions 3-4)
-		// Level: B1 (positions 5-6)
-		// Bin: 02 (positions 7-8)
-
-		row := detail.LocationCode[0:2]   // "YMK"
-		bay := detail.LocationCode[2:4]   // "49"
-		level := detail.LocationCode[4:6] // "B1"
-		bin := detail.LocationCode[6:8]   // "02"
-
-		// Determine area based on bay number (odd/even)
+	created := make([]string, 0)
+	updated := make([]string, 0)
+	for _, d := range details {
+		// RRBBLLNN: Row 0-1, Bay 2-3, Level 4-5, Bin 6-7.
+		rowCode, bay, level, bin := d.LocationCode[0:2], d.LocationCode[2:4], d.LocationCode[4:6], d.LocationCode[6:8]
 		area := "Unknown"
-		bayInt, err := strconv.Atoi(bay)
-		if err == nil {
-			if bayInt%2 != 0 {
-				area = "ganjil"
-			} else {
+		if bayNo, convErr := strconv.Atoi(bay); convErr == nil {
+			if bayNo%2 == 0 {
 				area = "genap"
+			} else {
+				area = "ganjil"
 			}
 		}
 
-		location := models.Location{
-			LocationCode: detail.LocationCode,
-			WhsCode:      detail.WhsCode,
-			OwnerCode:    detail.OwnerCode,
-			Row:          row,
-			Bay:          bay,
-			Level:        level,
-			Bin:          bin,
-			Area:         area,
-			IsActive:     true,
-			IsPickable:   true,
-			CreatedBy:    userID,
-			UpdatedBy:    userID,
+		var existing models.Location
+		err := tx.Where("location_code = ?", d.LocationCode).First(&existing).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return rollback(fiber.StatusInternalServerError, ExcelLocationUploadResponse{Success: false, Message: "Failed to check existing location", Errors: []ExcelRowError{{Row: d.Row, Message: "Database Read Error", Detail: err.Error()}}})
 		}
 
-		if err := tx.Create(&location).Error; err != nil {
-			tx.Rollback()
-			return ctx.Status(fiber.StatusInternalServerError).JSON(ExcelLocationUploadResponse{
-				Success: false,
-				Message: "Failed to create location",
-				Errors: []ExcelRowError{
-					{Row: detail.Row, Message: "Database Insert Error", Detail: err.Error()},
-				},
-			})
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			location := models.Location{
+				LocationCode: d.LocationCode, WhsCode: d.WhsCode, OwnerCode: d.OwnerCode,
+				Row: rowCode, Bay: bay, Level: level, Bin: bin, Area: area,
+				IsActive: d.IsActive, IsPickable: d.IsPickable, CreatedBy: uid, UpdatedBy: uid,
+			}
+			if err := tx.Create(&location).Error; err != nil {
+				return rollback(fiber.StatusInternalServerError, ExcelLocationUploadResponse{Success: false, Message: "Failed to create location", Errors: []ExcelRowError{{Row: d.Row, Message: "Database Insert Error", Detail: err.Error()}}})
+			}
+			created = append(created, d.LocationCode)
+		} else {
+			updates := map[string]interface{}{
+				"whs_code": d.WhsCode, "owner_code": d.OwnerCode,
+				"row": rowCode, "bay": bay, "level": level, "bin": bin, "area": area,
+				"is_active": d.IsActive, "is_pickable": d.IsPickable, "updated_by": uid,
+			}
+			if err := tx.Model(&existing).Updates(updates).Error; err != nil {
+				return rollback(fiber.StatusInternalServerError, ExcelLocationUploadResponse{Success: false, Message: "Failed to update location", Errors: []ExcelRowError{{Row: d.Row, Message: "Database Update Error", Detail: err.Error()}}})
+			}
+			updated = append(updated, d.LocationCode)
 		}
-
-		createdLocations = append(createdLocations, detail.LocationCode)
-		successCount++
 	}
 
-	// Commit transaction
 	if err := tx.Commit().Error; err != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(ExcelLocationUploadResponse{
-			Success: false,
-			Message: "Failed to commit transaction",
-			Errors: []ExcelRowError{
-				{Row: 0, Message: "Transaction Commit Error", Detail: err.Error()},
-			},
-		})
+		return ctx.Status(fiber.StatusInternalServerError).JSON(ExcelLocationUploadResponse{Success: false, Message: "Failed to commit transaction", Errors: []ExcelRowError{{Row: 0, Message: "Transaction Commit Error", Detail: err.Error()}}})
 	}
 
-	return ctx.Status(fiber.StatusOK).JSON(ExcelLocationUploadResponse{
-		Success:          true,
-		Message:          fmt.Sprintf("Successfully created %d locations", successCount),
-		TotalRows:        len(details),
-		SuccessCount:     successCount,
-		FailedCount:      0,
-		CreatedLocations: createdLocations,
+	totalSuccess := len(created) + len(updated)
+	return ctx.JSON(ExcelLocationUploadResponse{
+		Success: true, Message: fmt.Sprintf("Successfully processed %d locations (%d created, %d updated)", totalSuccess, len(created), len(updated)),
+		TotalRows: len(details), SuccessCount: totalSuccess, CreatedCount: len(created), UpdatedCount: len(updated),
+		FailedCount: 0, CreatedLocations: created, UpdatedLocations: updated,
 	})
 }
 
-// Helper functions
-func (lc *LocationController) parseLocationDetailsFromExcel(rows [][]string) ([]ExcelLocationDetail, []ValidationError) {
-	var details []ExcelLocationDetail
-	var errors []ValidationError
+// Export memakai susunan kolom yang sama dengan template upload.
+func (lc *LocationController) ExportLocationsToExcel(ctx *fiber.Ctx) error {
+	var locations []models.Location
+	if err := lc.DB.Order("location_code ASC").Find(&locations).Error; err != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to fetch locations", "error": err.Error()})
+	}
 
-	// Start from row 2 (index 1), assuming row 1 is header
+	f := excelize.NewFile()
+	defer f.Close()
+	sheet := "Location Template"
+	if err := f.SetSheetName("Sheet1", sheet); err != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to prepare Excel sheet"})
+	}
+	headers := []string{"Location Code", "Warehouse Code", "Owner Code", "Is Active", "Is Pickable"}
+	for i, h := range headers {
+		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
+		if err := f.SetCellValue(sheet, cell, h); err != nil {
+			return err
+		}
+	}
+	for i, loc := range locations {
+		rowNo := i + 2
+		values := []interface{}{loc.LocationCode, loc.WhsCode, loc.OwnerCode, loc.IsActive, loc.IsPickable}
+		for col, value := range values {
+			cell, _ := excelize.CoordinatesToCellName(col+1, rowNo)
+			if err := f.SetCellValue(sheet, cell, value); err != nil {
+				return err
+			}
+		}
+	}
+	for col, width := range []float64{22, 20, 20, 14, 16} {
+		name, _ := excelize.ColumnNumberToName(col + 1)
+		_ = f.SetColWidth(sheet, name, name, width)
+	}
+	style, err := f.NewStyle(&excelize.Style{Font: &excelize.Font{Bold: true, Color: "FFFFFF"}, Fill: excelize.Fill{Type: "pattern", Color: []string{"059669"}, Pattern: 1}, Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"}})
+	if err == nil {
+		_ = f.SetCellStyle(sheet, "A1", "E1", style)
+	}
+	_ = f.SetPanes(sheet, &excelize.Panes{Freeze: true, YSplit: 1, TopLeftCell: "A2", ActivePane: "bottomLeft"})
+
+	ctx.Set(fiber.HeaderContentType, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+	ctx.Set(fiber.HeaderContentDisposition, `attachment; filename="Location_Export.xlsx"`)
+	return f.Write(ctx.Response().BodyWriter())
+}
+
+func parseLocationDetailsFromExcel(rows [][]string) ([]ExcelLocationDetail, []ValidationError) {
+	details := make([]ExcelLocationDetail, 0, len(rows)-1)
+	validationErrors := make([]ValidationError, 0)
+	if len(rows) < 2 {
+		return details, validationErrors
+	}
+
+	// Header-based mapping, with legacy positional fallback for the first three columns.
+	indices := map[string]int{}
+	for i, h := range rows[0] {
+		key := strings.ToLower(strings.NewReplacer(" ", "", "_", "", "-", "").Replace(strings.TrimSpace(h)))
+		indices[key] = i
+	}
+	index := func(names []string, fallback int) int {
+		for _, name := range names {
+			if v, ok := indices[name]; ok {
+				return v
+			}
+		}
+		return fallback
+	}
+	locIdx := index([]string{"locationcode"}, 0)
+	whsIdx := index([]string{"warehousecode", "whscode"}, 1)
+	ownerIdx := index([]string{"ownercode"}, 2)
+	activeIdx := index([]string{"isactive"}, -1)
+	pickableIdx := index([]string{"ispickable"}, -1)
+
 	for i := 1; i < len(rows); i++ {
-		row := rows[i]
-		rowNum := i + 1
-
-		// Skip completely empty rows
-		if len(row) == 0 || (strings.TrimSpace(getCellx(row, 0)) == "" && strings.TrimSpace(getCellx(row, 1)) == "") {
+		r := rows[i]
+		if strings.TrimSpace(getCellx(r, locIdx)) == "" && strings.TrimSpace(getCellx(r, whsIdx)) == "" && strings.TrimSpace(getCellx(r, ownerIdx)) == "" {
 			continue
 		}
-
-		detail := ExcelLocationDetail{Row: rowNum}
-
-		// Parse columns
-		detail.LocationCode = strings.TrimSpace(strings.ToUpper(getCellx(row, 0)))
-		detail.WhsCode = strings.TrimSpace(strings.ToUpper(getCellx(row, 1)))
-		detail.OwnerCode = strings.TrimSpace(strings.ToUpper(getCellx(row, 2)))
-
-		if detail.OwnerCode == "" {
-			errors = append(errors, ValidationError{
-				Field:   "OwnerCode",
-				Message: "Owner code cannot be empty",
-				Row:     rowNum,
-			})
+		d := ExcelLocationDetail{Row: i + 1, LocationCode: strings.ToUpper(getCellx(r, locIdx)), WhsCode: strings.ToUpper(getCellx(r, whsIdx)), OwnerCode: strings.ToUpper(getCellx(r, ownerIdx)), IsActive: true, IsPickable: true}
+		rowHasError := false
+		if d.LocationCode == "" {
+			validationErrors = append(validationErrors, ValidationError{Field: "LocationCode", Message: "Location code cannot be empty", Row: d.Row})
+			rowHasError = true
+		}
+		if d.WhsCode == "" {
+			validationErrors = append(validationErrors, ValidationError{Field: "WhsCode", Message: "Warehouse code cannot be empty", Row: d.Row})
+			rowHasError = true
+		}
+		if d.OwnerCode == "" {
+			validationErrors = append(validationErrors, ValidationError{Field: "OwnerCode", Message: "Owner code cannot be empty", Row: d.Row})
+			rowHasError = true
+		}
+		if rowHasError {
 			continue
 		}
-
-		// Validate required fields
-		if detail.LocationCode == "" {
-			errors = append(errors, ValidationError{
-				Field:   "LocationCode",
-				Message: "Location code cannot be empty",
-				Row:     rowNum,
-			})
+		if len(d.LocationCode) != 8 {
+			validationErrors = append(validationErrors, ValidationError{Field: "LocationCode", Message: fmt.Sprintf("Location code must be exactly 8 characters; received %d (%s)", len(d.LocationCode), d.LocationCode), Row: d.Row})
 			continue
 		}
-
-		if detail.WhsCode == "" {
-			errors = append(errors, ValidationError{
-				Field:   "WhsCode",
-				Message: "Warehouse code cannot be empty",
-				Row:     rowNum,
-			})
-			continue
-		}
-
-		// Validate location code length (must be exactly 8 characters)
-		if len(detail.LocationCode) != 8 {
-			errors = append(errors, ValidationError{
-				Field:   "LocationCode",
-				Message: fmt.Sprintf("Location code must be exactly 8 characters. Current: %d characters (%s)", len(detail.LocationCode), detail.LocationCode),
-				Row:     rowNum,
-			})
-			continue
-		}
-
-		// Validate location code format (alphanumeric only)
-		for _, char := range detail.LocationCode {
-			if !((char >= 'A' && char <= 'Z') || (char >= '0' && char <= '9')) {
-				errors = append(errors, ValidationError{
-					Field:   "LocationCode",
-					Message: "Location code must contain only uppercase letters and numbers",
-					Row:     rowNum,
-				})
+		valid := true
+		for _, ch := range d.LocationCode {
+			if !((ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+				valid = false
 				break
 			}
 		}
-
-		// Validate bay (positions 3-4) must be numeric
-		bay := detail.LocationCode[3:5]
-		if _, err := strconv.Atoi(bay); err != nil {
-			errors = append(errors, ValidationError{
-				Field:   "LocationCode",
-				Message: fmt.Sprintf("Bay (positions 4-5) must be numeric. Current bay: %s", bay),
-				Row:     rowNum,
-			})
+		if !valid {
+			validationErrors = append(validationErrors, ValidationError{Field: "LocationCode", Message: "Location code must contain only uppercase letters and numbers", Row: d.Row})
 			continue
 		}
-
-		// Validate bin (positions 7-8) must be numeric
-		bin := detail.LocationCode[7:]
-		if _, err := strconv.Atoi(bin); err != nil {
-			errors = append(errors, ValidationError{
-				Field:   "LocationCode",
-				Message: fmt.Sprintf("Bin (positions 8-9) must be numeric. Current bin: %s", bin),
-				Row:     rowNum,
-			})
+		if _, err := strconv.Atoi(d.LocationCode[2:4]); err != nil {
+			validationErrors = append(validationErrors, ValidationError{Field: "LocationCode", Message: "Bay (characters 3-4) must be numeric", Row: d.Row})
 			continue
 		}
-
-		details = append(details, detail)
+		if _, err := strconv.Atoi(d.LocationCode[6:8]); err != nil {
+			validationErrors = append(validationErrors, ValidationError{Field: "LocationCode", Message: "Bin (characters 7-8) must be numeric", Row: d.Row})
+			continue
+		}
+		if activeIdx >= 0 {
+			v, err := parseExcelBool(getCellx(r, activeIdx))
+			if err != nil {
+				validationErrors = append(validationErrors, ValidationError{Field: "IsActive", Message: err.Error(), Row: d.Row})
+				continue
+			}
+			d.IsActive = v
+		}
+		if pickableIdx >= 0 {
+			v, err := parseExcelBool(getCellx(r, pickableIdx))
+			if err != nil {
+				validationErrors = append(validationErrors, ValidationError{Field: "IsPickable", Message: err.Error(), Row: d.Row})
+				continue
+			}
+			d.IsPickable = v
+		}
+		details = append(details, d)
 	}
+	return details, validationErrors
+}
 
-	return details, errors
+func parseExcelBool(value string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "", "true", "1", "yes", "y", "active", "enabled":
+		return true, nil
+	case "false", "0", "no", "n", "inactive", "disabled":
+		return false, nil
+	default:
+		return false, fmt.Errorf("value must be TRUE/FALSE, YES/NO, or 1/0; received %q", value)
+	}
 }
 
 func (lc *LocationController) checkDuplicateLocations(details []ExcelLocationDetail) []ValidationError {
-	var errors []ValidationError
-	locationMap := make(map[string]int)
-
-	for _, detail := range details {
-		if existingRow, exists := locationMap[detail.LocationCode]; exists {
-			errors = append(errors, ValidationError{
-				Field:   "Duplicate",
-				Message: fmt.Sprintf("Duplicate location code found (same as row %d): %s", existingRow, detail.LocationCode),
-				Row:     detail.Row,
-			})
+	seen := make(map[string]int)
+	var errs []ValidationError
+	for _, d := range details {
+		if first, ok := seen[d.LocationCode]; ok {
+			errs = append(errs, ValidationError{Field: "LocationCode", Message: fmt.Sprintf("Duplicate location code (also found on row %d): %s", first, d.LocationCode), Row: d.Row})
 		} else {
-			locationMap[detail.LocationCode] = detail.Row
+			seen[d.LocationCode] = d.Row
 		}
 	}
-
-	return errors
+	return errs
 }
 
 func (lc *LocationController) validateWarehouses(tx *gorm.DB, details []ExcelLocationDetail) []ValidationError {
-	var errorss []ValidationError
-	warehouseMap := make(map[string]bool)
-
-	// Get unique warehouse codes
-	uniqueWhsCodes := make(map[string][]int)
-	for _, detail := range details {
-		uniqueWhsCodes[detail.WhsCode] = append(uniqueWhsCodes[detail.WhsCode], detail.Row)
+	rowsByCode := map[string][]int{}
+	for _, d := range details {
+		rowsByCode[d.WhsCode] = append(rowsByCode[d.WhsCode], d.Row)
 	}
-
-	// Check each warehouse exists
-	for whsCode, rows := range uniqueWhsCodes {
-		if _, checked := warehouseMap[whsCode]; !checked {
-			var warehouse models.Warehouse
-			if err := tx.Where("code = ?", whsCode).First(&warehouse).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					// Add error for all rows with this warehouse code
-					for _, rowNum := range rows {
-						errorss = append(errorss, ValidationError{
-							Field:   "WhsCode",
-							Message: fmt.Sprintf("Warehouse not found: %s", whsCode),
-							Row:     rowNum,
-						})
-					}
-				} else {
-					// Database error
-					for _, rowNum := range rows {
-						errorss = append(errorss, ValidationError{
-							Field:   "WhsCode",
-							Message: fmt.Sprintf("Failed to validate warehouse: %s", err.Error()),
-							Row:     rowNum,
-						})
-					}
-				}
-				warehouseMap[whsCode] = false
-			} else {
-				warehouseMap[whsCode] = true
+	var errs []ValidationError
+	for code, rowNums := range rowsByCode {
+		var wh models.Warehouse
+		if err := tx.Where("code = ?", code).First(&wh).Error; err != nil {
+			message := fmt.Sprintf("Warehouse not found: %s", code)
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				message = "Failed to validate warehouse: " + err.Error()
+			}
+			for _, n := range rowNums {
+				errs = append(errs, ValidationError{Field: "WhsCode", Message: message, Row: n})
 			}
 		}
 	}
-
-	return errorss
+	return errs
 }
 
 func (lc *LocationController) validateOwners(tx *gorm.DB, details []ExcelLocationDetail) []ValidationError {
-	var errorss []ValidationError
-	ownerMap := make(map[string]bool)
-
-	uniqueOwnerCodes := make(map[string][]int)
-	for _, detail := range details {
-		uniqueOwnerCodes[detail.OwnerCode] = append(uniqueOwnerCodes[detail.OwnerCode], detail.Row)
+	rowsByCode := map[string][]int{}
+	for _, d := range details {
+		rowsByCode[d.OwnerCode] = append(rowsByCode[d.OwnerCode], d.Row)
 	}
-
-	for ownerCode, rows := range uniqueOwnerCodes {
-		if _, checked := ownerMap[ownerCode]; !checked {
-			var owner models.Owner
-			if err := tx.Where("code = ?", ownerCode).First(&owner).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					for _, rowNum := range rows {
-						errorss = append(errorss, ValidationError{
-							Field:   "OwnerCode",
-							Message: fmt.Sprintf("Owner not found: %s", ownerCode),
-							Row:     rowNum,
-						})
-					}
-				} else {
-					for _, rowNum := range rows {
-						errorss = append(errorss, ValidationError{
-							Field:   "OwnerCode",
-							Message: fmt.Sprintf("Failed to validate owner: %s", err.Error()),
-							Row:     rowNum,
-						})
-					}
-				}
-				ownerMap[ownerCode] = false
-			} else {
-				ownerMap[ownerCode] = true
+	var errs []ValidationError
+	for code, rowNums := range rowsByCode {
+		var owner models.Owner
+		if err := tx.Where("code = ?", code).First(&owner).Error; err != nil {
+			message := fmt.Sprintf("Owner not found: %s", code)
+			if !errors.Is(err, gorm.ErrRecordNotFound) {
+				message = "Failed to validate owner: " + err.Error()
+			}
+			for _, n := range rowNums {
+				errs = append(errs, ValidationError{Field: "OwnerCode", Message: message, Row: n})
 			}
 		}
 	}
-
-	return errorss
-}
-
-func (lc *LocationController) checkExistingLocations(tx *gorm.DB, details []ExcelLocationDetail) []ValidationError {
-	var errorss []ValidationError
-
-	for _, detail := range details {
-		var existingLocation models.Location
-		if err := tx.Where("location_code = ?", detail.LocationCode).First(&existingLocation).Error; err == nil {
-			errorss = append(errorss, ValidationError{
-				Field:   "LocationCode",
-				Message: fmt.Sprintf("Location already exists in database: %s", detail.LocationCode),
-				Row:     detail.Row,
-			})
-		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
-			errorss = append(errorss, ValidationError{
-				Field:   "LocationCode",
-				Message: fmt.Sprintf("Failed to check location: %s", err.Error()),
-				Row:     detail.Row,
-			})
-		}
-	}
-
-	return errorss
+	return errs
 }
 
 func getCellx(row []string, index int) string {
-	if index < len(row) {
+	if index >= 0 && index < len(row) {
 		return strings.TrimSpace(row[index])
 	}
 	return ""
 }
-
-//====================================================================
-// END CREATE LOCATION FROM EXCEL
-//====================================================================
 
 // GetDistinctRows mengembalikan daftar Row unik dari master Location,
 // dipakai untuk populate pilihan checkbox di modal "Print by Row".
