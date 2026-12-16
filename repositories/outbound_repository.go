@@ -473,8 +473,8 @@ func (r *OutboundRepository) GetPickingSheet(outbound_id int) ([]PaperPickingShe
         a.item_code, 
         sum(a.quantity) as sum_quantity,
         uc.conversion_rate as rate,
-		a.quantity,
-        -- sum(a.quantity) / uc.conversion_rate as quantity,
+		-- a.quantity,
+        sum(a.quantity) / uc.conversion_rate as quantity,
         od.uom,
         a.pallet, a.location,
         b.barcode, b.item_name, b.cbm, 
@@ -542,8 +542,7 @@ func (r *OutboundRepository) GetPickingSheet(outbound_id int) ([]PaperPickingShe
         od.uom,
 		ips.use_carton_number,
 		ips.use_fifo,
-		ips.use_serial_number,
-		a.quantity
+		ips.use_serial_number
         Order By a.outbound_detail_id ASC`
 
 	fmt.Println("Picking Sheet Query Executed")
