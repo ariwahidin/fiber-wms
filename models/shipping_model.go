@@ -48,6 +48,11 @@ type OrderHeader struct {
 	DeliveryDate    string `json:"delivery_date"`
 	LoadDate        string `json:"load_date"`
 	OrderType       string `json:"order_type"`
+	Origin          string `json:"origin" gorm:"type:nvarchar(100)"`
+	Destination     string `json:"destination" gorm:"type:nvarchar(100)"`
+	ServiceModa     string `json:"service_moda" gorm:"type:nvarchar(50)"`
+	ServiceType     string `json:"service_type" gorm:"type:nvarchar(50)"`
+	ChargeUom       string `json:"charge_uom" gorm:"type:nvarchar(50)"`
 	Driver          string `json:"driver"`
 	DriverPhone     string `json:"driver_phone" gorm:"type:varchar(30)"`
 	TruckType       string `json:"truck_type"`

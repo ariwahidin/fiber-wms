@@ -19,11 +19,12 @@ func Migrate(db *gorm.DB) error {
 }
 
 func MigrateBusinessUnit(db *gorm.DB) error {
-	return db.AutoMigrate(
+	if err := db.AutoMigrate(
 		&models.User{},
 		&models.Role{},
 		&models.Permission{},
 		&models.Product{},
+		&models.ProductNumberCounter{},
 		&models.Customer{},
 		&models.Supplier{},
 		&models.InboundHeader{},
@@ -48,6 +49,10 @@ func MigrateBusinessUnit(db *gorm.DB) error {
 		&models.OutboundFile{},
 		&models.ListOrderPart{},
 		&models.OrderHeader{},
+		&models.City{},
+		&models.ServiceModa{},
+		&models.ServiceType{},
+		&models.ChargeUom{},
 		&models.OrderDetail{},
 		&models.OrderShipmentScan{},
 		&models.Uom{},
@@ -127,5 +132,28 @@ func MigrateBusinessUnit(db *gorm.DB) error {
 		&models.SuratJalanHeader{},
 		&models.SuratJalanDetail{},
 		&models.SuratJalanPackage{},
-	)
+	); err != nil {
+		return err
+	}
+
+	// Product.BeforeCreate uses this singleton row to allocate product numbers.
+	// Bootstrap it from existing products so both fresh and existing databases work.
+	return db.Transaction(func(tx *gorm.DB) error {
+		var maxNumber int
+		if err := tx.Model(&models.Product{}).Select("COALESCE(MAX(product_number), 0)").Scan(&maxNumber).Error; err != nil {
+			return err
+		}
+		var counter models.ProductNumberCounter
+		err := tx.First(&counter, 1).Error
+		if err == gorm.ErrRecordNotFound {
+			return tx.Create(&models.ProductNumberCounter{ID: 1, LastNumber: maxNumber}).Error
+		}
+		if err != nil {
+			return err
+		}
+		if counter.LastNumber < maxNumber {
+			return tx.Model(&counter).Update("last_number", maxNumber).Error
+		}
+		return nil
+	})
 }

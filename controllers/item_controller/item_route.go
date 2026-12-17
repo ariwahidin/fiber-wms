@@ -48,4 +48,6 @@ func SetupProductRoutes(app *fiber.App) {
 	apiCategory.Put("/:id", categoryController.UpdateCategory)
 	apiCategory.Delete("/:id", categoryController.DeleteCategory)
 
+	(&ItemPackagingController{}).SetupRoutes(app)
+
 }

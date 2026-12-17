@@ -19,6 +19,7 @@ import (
 
 func RunSeeders(db *gorm.DB) {
 	SeedMenus(db)
+	SeedShippingIntegrationMasters(db)
 	SeedUoms(db)
 	// SeedWarehouse(db)
 	SeedUserMaster(db)
@@ -96,34 +97,37 @@ func SeedUoms(db *gorm.DB) {
 }
 
 func SeedMenus(db *gorm.DB) error {
+	parent := models.Menu{Name: "Master Data", Path: "#", Icon: "Database", MenuOrder: 1}
+	if err := db.Where("name = ? AND path = ?", parent.Name, parent.Path).FirstOrCreate(&parent).Error; err != nil {
+		return err
+	}
+	parentID := uint(parent.ID)
 	menus := []models.Menu{
-		{
-			Name:      "Master Data",
-			Path:      "#",
-			Icon:      "Database",
-			MenuOrder: 1,
-		},
 		{
 			Name:      "Product",
 			Path:      "/wms/master/product",
 			Icon:      "Box",
 			MenuOrder: 1,
-			ParentID:  getMenuIDByName(db, "Master Data"), // ambil ID parent
+			ParentID:  &parentID,
 		},
 		{
 			Name:      "Supplier",
 			Path:      "/wms/master/supplier",
 			Icon:      "Truck",
 			MenuOrder: 2,
-			ParentID:  getMenuIDByName(db, "Master Data"),
+			ParentID:  &parentID,
 		},
 		{
 			Name:      "Handling",
 			Path:      "/wms/master/handling",
 			Icon:      "Truck",
 			MenuOrder: 3,
-			ParentID:  getMenuIDByName(db, "Master Data"),
+			ParentID:  &parentID,
 		},
+		{Name: "City", Path: "/wms/master/city", Icon: "MapPin", MenuOrder: 4, ParentID: &parentID},
+		{Name: "Service Moda", Path: "/wms/master/service-moda", Icon: "Truck", MenuOrder: 5, ParentID: &parentID},
+		{Name: "Service Type", Path: "/wms/master/service-type", Icon: "List", MenuOrder: 6, ParentID: &parentID},
+		{Name: "Charge UOM", Path: "/wms/master/charge-uom", Icon: "Ruler", MenuOrder: 7, ParentID: &parentID},
 	}
 
 	for _, menu := range menus {
@@ -139,6 +143,27 @@ func SeedMenus(db *gorm.DB) error {
 	}
 
 	return nil
+}
+
+func SeedShippingIntegrationMasters(db *gorm.DB) {
+	cities := []models.City{
+		{Code: "CIBITUNG", Name: "CIBITUNG", Province: "WEST JAVA", IsActive: true},
+		{Code: "BANDUNG", Name: "BANDUNG", Province: "WEST JAVA", IsActive: true},
+		{Code: "JAKARTA", Name: "JAKARTA", Province: "DKI JAKARTA", IsActive: true},
+		{Code: "BEKASI", Name: "BEKASI", Province: "WEST JAVA", IsActive: true},
+		{Code: "BOGOR", Name: "BOGOR", Province: "WEST JAVA", IsActive: true},
+		{Code: "DEPOK", Name: "DEPOK", Province: "WEST JAVA", IsActive: true},
+		{Code: "TANGERANG", Name: "TANGERANG", Province: "BANTEN", IsActive: true},
+	}
+	for _, row := range cities {
+		db.Where("code = ?", row.Code).FirstOrCreate(&models.City{}, row)
+	}
+	moda := models.ServiceModa{Code: "LAND", Name: "LAND", IsActive: true}
+	db.Where("code = ?", moda.Code).FirstOrCreate(&models.ServiceModa{}, moda)
+	service := models.ServiceType{Code: "FTL", Name: "FTL", IsActive: true}
+	db.Where("code = ?", service.Code).FirstOrCreate(&models.ServiceType{}, service)
+	uom := models.ChargeUom{Code: "TRIP", Name: "TRIP", IsActive: true}
+	db.Where("code = ?", uom.Code).FirstOrCreate(&models.ChargeUom{}, uom)
 }
 
 func SeedUserMaster(db *gorm.DB) {

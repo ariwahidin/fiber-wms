@@ -211,6 +211,7 @@ func main() {
 	transporter_controller.SetupTransporterRoutes(app)
 	truck_controller.SetupTruckRoutes(app)
 	origin_controller.SetupOriginRoutes(app)
+	controllers.SetupShippingMasterRoutes(app)
 	location_controller.SetupLocationRoutes(app)
 	vas_controller.SetupVasRoutes(app)
 	qa_controller.SetupQaRoutes(app)

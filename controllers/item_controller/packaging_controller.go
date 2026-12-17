@@ -1,6 +1,8 @@
 package item_controller
 
 import (
+	"fiber-app/config"
+	"fiber-app/database"
 	"fiber-app/middleware"
 	"fiber-app/models"
 	"fmt"
@@ -505,13 +507,14 @@ func (ctrl *ItemPackagingController) CreateItemPackagingFromExcel(c *fiber.Ctx) 
 
 // SetupRoutes - Setup routes for item packaging
 func (ctrl *ItemPackagingController) SetupRoutes(app *fiber.App) {
-	api := app.Group("/api/v1", middleware.AuthMiddleware)
+	api := app.Group(config.MAIN_ROUTES+"/product/item-packaging", middleware.AuthMiddleware)
+	api.Use(database.InjectDBMiddleware(ctrl))
 
-	api.Get("/product/item-packaging", ctrl.GetAll)
-	api.Get("/product/item-packaging/item-codes", ctrl.GetItemCodeOptions)
-	api.Get("/product/item-packaging/:id", ctrl.GetByID)
-	api.Post("/product/item-packaging", ctrl.Create)
-	api.Post("/product/item-packaging/upload-excel", ctrl.CreateItemPackagingFromExcel)
-	api.Put("/product/item-packaging/:id", ctrl.Update)
-	api.Delete("/product/item-packaging/:id", ctrl.Delete)
+	api.Get("/", ctrl.GetAll)
+	api.Get("/item-codes", ctrl.GetItemCodeOptions)
+	api.Post("/", ctrl.Create)
+	api.Post("/upload-excel", ctrl.CreateItemPackagingFromExcel)
+	api.Get("/:id", ctrl.GetByID)
+	api.Put("/:id", ctrl.Update)
+	api.Delete("/:id", ctrl.Delete)
 }

@@ -13,6 +13,8 @@ func SetupMasterCartonRoutes(app *fiber.App) {
 	masterCartonController := &controllers.MasterCartonController{}
 	api := app.Group(config.MAIN_ROUTES+"/master-cartons", middleware.AuthMiddleware)
 	api.Use(database.InjectDBMiddleware(masterCartonController))
+	api.Post("/upload-excel", masterCartonController.CreateFromExcel)
+	api.Get("/export-excel", masterCartonController.ExportToExcel)
 	api.Post("/", masterCartonController.Create)
 	api.Get("/", masterCartonController.GetAll)
 	api.Get("/:id", masterCartonController.GetByID)

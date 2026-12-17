@@ -12,12 +12,15 @@ import (
 )
 
 var (
-	MAIN_ROUTES         string
-	GUEST_ROUTES        string
-	APP_PORT            string
-	JWTSecret           string
-	N8NIntegrationToken string
-	JWTExpiration       int
+	MAIN_ROUTES            string
+	GUEST_ROUTES           string
+	APP_PORT               string
+	JWTSecret              string
+	N8NIntegrationToken    string
+	TMSExternalJobsEnabled bool
+	TMSExternalJobsURL     string
+	TMSExternalJobsAPIKey  string
+	JWTExpiration          int
 
 	DBDriver   string
 	DBHost     string
@@ -49,6 +52,9 @@ func LoadConfig() {
 	JWTSecret = getEnv("JWT_SECRET", "wms_express_laravel_key_secret")
 	JWTExpiration = getEnvAsInt("JWT_EXPIRATION", 86400)
 	N8NIntegrationToken = getEnv("N8N_INTEGRATION_TOKEN", "")
+	TMSExternalJobsEnabled = getEnvAsBool("TMS_EXTERNAL_JOBS_ENABLED", false)
+	TMSExternalJobsURL = getEnv("TMS_EXTERNAL_JOBS_URL", "")
+	TMSExternalJobsAPIKey = getEnv("TMS_EXTERNAL_JOBS_API_KEY", "")
 
 	// Database Configuration
 	DBDriver = getEnv("DB_DRIVER", "mssql")

@@ -2,8 +2,10 @@ package controllers
 
 import (
 	"errors"
+	"fiber-app/config"
 	"fiber-app/models"
 	"fiber-app/repositories"
+	tms_service "fiber-app/services"
 	integration_service "fiber-app/services/integration_service"
 	"fiber-app/types"
 	"fmt"
@@ -128,6 +130,11 @@ type Order struct {
 	LoadStartTime   string            `json:"load_start_time"`
 	LoadEndTime     string            `json:"load_end_time"`
 	OrderType       string            `json:"order_type"`
+	Origin          string            `json:"origin"`
+	Destination     string            `json:"destination"`
+	ServiceModa     string            `json:"service_moda"`
+	ServiceType     string            `json:"service_type"`
+	ChargeUom       string            `json:"charge_uom"`
 	Remarks         string            `json:"remarks"`
 	Items           []OrderItem       `json:"items"`
 }
@@ -248,6 +255,11 @@ func (c *ShippingController) CreateOrder(ctx *fiber.Ctx) error {
 	orderHeader.LoadStartTime = payload.LoadStartTime
 	orderHeader.LoadEndTime = payload.LoadEndTime
 	orderHeader.OrderType = payload.OrderType
+	orderHeader.Origin = strings.ToUpper(strings.TrimSpace(payload.Origin))
+	orderHeader.Destination = strings.ToUpper(strings.TrimSpace(payload.Destination))
+	orderHeader.ServiceModa = strings.ToUpper(strings.TrimSpace(payload.ServiceModa))
+	orderHeader.ServiceType = strings.ToUpper(strings.TrimSpace(payload.ServiceType))
+	orderHeader.ChargeUom = strings.ToUpper(strings.TrimSpace(payload.ChargeUom))
 	orderHeader.Remarks = payload.Remarks
 	orderHeader.CreatedBy = userID
 	orderHeader.CreatedAt = now
@@ -748,9 +760,18 @@ func (c *ShippingController) UpdateOrderByID(ctx *fiber.Ctx) error {
 	var orderHeader models.OrderHeader
 	if err := tx.Debug().First(&orderHeader, "order_no = ?", order_no).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			tx.Rollback()
 			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Order not found"})
 		}
+		tx.Rollback()
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+	if strings.EqualFold(strings.TrimSpace(orderHeader.Status), "loaded") {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"success": false,
+			"message": "Loaded shipping orders cannot be edited. Reopen the order first if changes are required.",
+		})
 	}
 	orderHeader.Driver = payload.Driver
 	orderHeader.DriverPhone = payload.DriverPhone
@@ -764,12 +785,27 @@ func (c *ShippingController) UpdateOrderByID(ctx *fiber.Ctx) error {
 	orderHeader.LoadStartTime = payload.LoadStartTime
 	orderHeader.LoadEndTime = payload.LoadEndTime
 	orderHeader.OrderType = payload.OrderType
+	orderHeader.Origin = strings.ToUpper(strings.TrimSpace(payload.Origin))
+	orderHeader.Destination = strings.ToUpper(strings.TrimSpace(payload.Destination))
+	orderHeader.ServiceModa = strings.ToUpper(strings.TrimSpace(payload.ServiceModa))
+	orderHeader.ServiceType = strings.ToUpper(strings.TrimSpace(payload.ServiceType))
+	orderHeader.ChargeUom = strings.ToUpper(strings.TrimSpace(payload.ChargeUom))
 	orderHeader.Remarks = payload.Remarks
 	orderHeader.CreatedBy = userID
 	orderHeader.CreatedAt = time.Now()
 	orderHeader.UpdatedAt = time.Now()
 
 	if err := tx.Model(&models.OrderHeader{}).Where("id = ?", orderHeader.ID).Updates(orderHeader).Error; err != nil {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+	// Use a map for these fields so GORM writes the submitted strings explicitly,
+	// including intentional empty values when a user clears a selection.
+	if err := tx.Model(&models.OrderHeader{}).Where("id = ?", orderHeader.ID).Updates(map[string]interface{}{
+		"origin": orderHeader.Origin, "destination": orderHeader.Destination,
+		"service_moda": orderHeader.ServiceModa, "service_type": orderHeader.ServiceType,
+		"charge_uom": orderHeader.ChargeUom,
+	}).Error; err != nil {
 		tx.Rollback()
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 	}
@@ -929,14 +965,39 @@ func (c *ShippingController) UpdateOrderByID(ctx *fiber.Ctx) error {
 }
 
 func (c *ShippingController) DeleteItemOrderByID(ctx *fiber.Ctx) error {
-
 	id := ctx.Params("id")
-
-	// Hard Delete Order Header
-	if err := c.DB.Where("id = ?", id).Unscoped().Delete(&models.OrderDetail{}).Error; err != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	tx := c.DB.Begin()
+	if tx.Error != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Could not start transaction", "error": tx.Error.Error()})
 	}
-
+	var item models.OrderDetail
+	if err := tx.First(&item, "id = ?", id).Error; err != nil {
+		tx.Rollback()
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"success": false, "message": "Order item not found"})
+		}
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to load order item", "error": err.Error()})
+	}
+	var orderHeader models.OrderHeader
+	if err := tx.Select("id", "status").First(&orderHeader, "id = ?", item.OrderID).Error; err != nil {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to load shipping order", "error": err.Error()})
+	}
+	if strings.EqualFold(strings.TrimSpace(orderHeader.Status), "loaded") {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{
+			"success": false,
+			"message": "Items in a loaded shipping order cannot be edited.",
+		})
+	}
+	if err := tx.Unscoped().Delete(&item).Error; err != nil {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to delete order item", "error": err.Error()})
+	}
+	if err := tx.Commit().Error; err != nil {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to commit item deletion", "error": err.Error()})
+	}
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"success": true, "message": "Delete Order successfully"})
 }
 func (c *ShippingController) UpdateOrderStatus(ctx *fiber.Ctx) error {
@@ -974,34 +1035,109 @@ func (c *ShippingController) UpdateOrderStatus(ctx *fiber.Ctx) error {
 
 	userID := int(ctx.Locals("userID").(float64))
 
+	if payload.Status == "loaded" {
+		if !config.TMSExternalJobsEnabled {
+			var openOrders []models.OrderHeader
+			if err := c.DB.Select("id", "order_no").Where("order_no IN ? AND status = ?", payload.OrderNos, "open").Find(&openOrders).Error; err != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+					"success": false, "message": "Failed to load open shipping orders", "error": err.Error(),
+				})
+			}
+			result := c.DB.Model(&models.OrderHeader{}).
+				Where("order_no IN ? AND status = ?", payload.OrderNos, "open").
+				Updates(map[string]interface{}{
+					"status": "loaded", "updated_by": userID, "updated_at": time.Now(),
+				})
+			if result.Error != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+					"success": false, "message": "Failed to update status", "error": result.Error.Error(),
+				})
+			}
+			for _, order := range openOrders {
+				orderNo := order.OrderNo
+				go integration_service.Dispatch(c.DB, c.QueryDB, "order.loaded", map[string]interface{}{
+					"order_no": orderNo, "status": "loaded", "updated_by": userID,
+				})
+			}
+			return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
+				"success":       true,
+				"message":       fmt.Sprintf("%d order(s) updated to 'loaded' (TMS integration disabled)", result.RowsAffected),
+				"rows_affected": result.RowsAffected,
+			})
+		}
+
+		// Push only on a real open -> loaded transition. Keep the WMS order open
+		// when TMS rejects the payload so the user can correct data and retry.
+		var transitioned []string
+		pushErrors := make(map[string]string)
+		seen := make(map[string]bool)
+		for _, orderNo := range payload.OrderNos {
+			orderNo = strings.TrimSpace(orderNo)
+			if orderNo == "" || seen[orderNo] {
+				continue
+			}
+			seen[orderNo] = true
+
+			var current models.OrderHeader
+			err := c.DB.Select("id", "order_no", "status").Where("order_no = ?", orderNo).First(&current).Error
+			if err != nil {
+				pushErrors[orderNo] = "Shipping order not found: " + err.Error()
+				continue
+			}
+			if !strings.EqualFold(current.Status, "open") {
+				continue
+			}
+
+			if err := tms_service.PushShippingOrderToTMS(c.DB, orderNo); err != nil {
+				pushErrors[orderNo] = err.Error()
+				continue
+			}
+			result := c.DB.Model(&models.OrderHeader{}).
+				Where("order_no = ? AND status = ?", orderNo, "open").
+				Updates(map[string]interface{}{
+					"status": "loaded", "updated_by": userID, "updated_at": time.Now(),
+				})
+			if result.Error != nil {
+				pushErrors[orderNo] = "TMS accepted the job but WMS status update failed: " + result.Error.Error()
+				continue
+			}
+			if result.RowsAffected > 0 {
+				transitioned = append(transitioned, orderNo)
+			}
+		}
+
+		for _, orderNo := range transitioned {
+			orderNo := orderNo
+			go integration_service.Dispatch(c.DB, c.QueryDB, "order.loaded", map[string]interface{}{
+				"order_no": orderNo, "status": "loaded", "updated_by": userID,
+			})
+		}
+
+		if len(pushErrors) > 0 {
+			return ctx.Status(fiber.StatusBadGateway).JSON(fiber.Map{
+				"success":       false,
+				"message":       "Some shipping orders were not pushed to TMS and remain open.",
+				"rows_affected": len(transitioned),
+				"tms_errors":    pushErrors,
+			})
+		}
+		return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
+			"success":       true,
+			"message":       fmt.Sprintf("%d order(s) pushed to TMS and updated to 'loaded'", len(transitioned)),
+			"rows_affected": len(transitioned),
+		})
+	}
+
 	result := c.DB.Model(&models.OrderHeader{}).
 		Where("order_no IN ?", payload.OrderNos).
 		Updates(map[string]interface{}{
-			"status":     payload.Status,
-			"updated_by": userID,
-			"updated_at": time.Now(),
+			"status": payload.Status, "updated_by": userID, "updated_at": time.Now(),
 		})
-
 	if result.Error != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"success": false,
-			"message": "Failed to update status",
-			"error":   result.Error.Error(),
+			"success": false, "message": "Failed to update status", "error": result.Error.Error(),
 		})
 	}
-
-	if payload.Status == "loaded" {
-		go func() {
-			for _, orderNo := range payload.OrderNos {
-				integration_service.Dispatch(c.DB, c.QueryDB, "order.loaded", map[string]interface{}{
-					"order_no":   orderNo,
-					"status":     payload.Status,
-					"updated_by": userID,
-				})
-			}
-		}()
-	}
-
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
 		"success":       true,
 		"message":       fmt.Sprintf("%d order(s) updated to '%s'", result.RowsAffected, payload.Status),
