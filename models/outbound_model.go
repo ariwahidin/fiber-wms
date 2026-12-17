@@ -14,6 +14,7 @@ type OutboundHeader struct {
 	OutboundDate        string    `json:"outbound_date"`
 	OwnerCode           string    `json:"owner_code" validate:"required" gorm:"not null"`
 	ShipmentID          string    `json:"shipment_id" gorm:"unique"`
+	PONoDeliveryOrder   string    `json:"po_no_delivery_order"`
 	CustomerCode        string    `json:"customer_code"`
 	WhsCode             string    `json:"whs_code"`
 	Status              string    `json:"status" gorm:"default:'draft'"`

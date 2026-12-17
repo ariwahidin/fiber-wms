@@ -54,6 +54,7 @@ type Outbound struct {
 	OutboundDate       string            `json:"outbound_date"`
 	CustomerCode       string            `json:"customer_code"`
 	ShipmentID         string            `json:"shipment_id"`
+	PONoDeliveryOrder  string            `json:"po_no_delivery_order"`
 	Mode               string            `json:"mode"`
 	Status             string            `json:"status"`
 	WhsCode            string            `json:"whs_code"`
@@ -266,6 +267,7 @@ func (c *OutboundController) CreateOutbound(ctx *fiber.Ctx) error {
 	OutboundHeader.CustomerCode = customer.CustomerCode
 	OutboundHeader.OutboundDate = payload.OutboundDate
 	OutboundHeader.ShipmentID = payload.ShipmentID
+	OutboundHeader.PONoDeliveryOrder = payload.PONoDeliveryOrder
 	OutboundHeader.WhsCode = payload.WhsCode
 	OutboundHeader.OwnerCode = payload.OwnerCode
 	OutboundHeader.Remarks = payload.Remarks
@@ -1135,6 +1137,7 @@ func (c *OutboundController) UpdateOutboundByID(ctx *fiber.Ctx) error {
 
 	outboundHeader.OutboundDate = payload.OutboundDate
 	outboundHeader.ShipmentID = payload.ShipmentID
+	outboundHeader.PONoDeliveryOrder = payload.PONoDeliveryOrder
 	outboundHeader.CustomerCode = customer.CustomerCode
 	outboundHeader.CustAddress = customer.CustAddr1
 	outboundHeader.CustCity = customer.CustCity

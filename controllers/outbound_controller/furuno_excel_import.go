@@ -103,6 +103,7 @@ type FurunoOrderRow struct {
 	Quantity              float64
 	Unit                  string
 	ShipmentID            string
+	PONoDeliveryOrder     string
 	OutboundDate          string
 	CustomerName          string
 	SerialNumber          string
@@ -132,6 +133,7 @@ var furunoRequiredHeaders = []string{
 	"quantity",
 	"unit",
 	"number",
+	"po no delivery order",
 	"date",
 	"customer",
 	"serial/production number",
@@ -731,9 +733,10 @@ func (c *OutboundController) CreateOutboundFromFurunoExcel(ctx *fiber.Ctx) error
 		// ---------------------------------------------------------------------
 
 		outboundHeader := models.OutboundHeader{
-			OutboundNo:   outboundNo,
-			OutboundDate: firstItem.OutboundDate,
-			ShipmentID:   shipmentID,
+			OutboundNo:        outboundNo,
+			OutboundDate:      firstItem.OutboundDate,
+			ShipmentID:        shipmentID,
+			PONoDeliveryOrder: firstItem.PONoDeliveryOrder,
 
 			CustomerCode: customer.CustomerCode,
 
@@ -1372,6 +1375,10 @@ func parseFurunoRows(
 			),
 		)
 
+		poNoDeliveryOrder := strings.TrimSpace(
+			getFurunoCell(row, headerMap, "po no delivery order"),
+		)
+
 		if shipmentID == "" {
 
 			errs = append(
@@ -1570,6 +1577,7 @@ func parseFurunoRows(
 				Quantity:              qty,
 				Unit:                  unit,
 				ShipmentID:            shipmentID,
+				PONoDeliveryOrder:     poNoDeliveryOrder,
 				OutboundDate:          parsedDate,
 				CustomerName:          customerName,
 				SerialNumber:          serialNumber,
