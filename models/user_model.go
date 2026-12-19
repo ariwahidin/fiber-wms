@@ -71,12 +71,13 @@ type LoginConflict struct {
 }
 
 type UserSession struct {
-	ID        uint64 `json:"id" gorm:"primaryKey;autoIncrement"`
-	UserID    uint64 `json:"userId" gorm:"not null;index"`
-	SessionID string `json:"sessionId" gorm:"size:64;not null;uniqueIndex"`
-	DeviceID  string `json:"deviceId" gorm:"size:64"`
-	IPAddress string `json:"ipAddress" gorm:"size:45"`
-	UserAgent string `json:"userAgent" gorm:"size:255"`
+	ID               uint64 `json:"id" gorm:"primaryKey;autoIncrement"`
+	UserID           uint64 `json:"userId" gorm:"not null;index"`
+	SessionID        string `json:"sessionId" gorm:"size:64;not null;uniqueIndex"`
+	RefreshTokenHash string `json:"-" gorm:"size:64"`
+	DeviceID         string `json:"deviceId" gorm:"size:64"`
+	IPAddress        string `json:"ipAddress" gorm:"size:45"`
+	UserAgent        string `json:"userAgent" gorm:"size:255"`
 
 	IsActive       bool      `json:"isActive" gorm:"not null;default:true;index"`
 	LastActivityAt time.Time `json:"lastActivityAt" gorm:"not null;index"`

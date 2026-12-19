@@ -3,7 +3,6 @@ package database
 
 import (
 	"errors"
-	"fiber-app/config"
 	"fiber-app/controllers/idgen"
 	"fiber-app/models"
 	"fiber-app/models/notification"
@@ -30,24 +29,6 @@ func RunSeeders(db *gorm.DB) {
 	SeedReportBuilder(db)
 	seedReasonCodes(db)
 	RunCompanyConfigMigration(db)
-}
-
-func SeedUnit(db *gorm.DB) {
-	unit := models.BusinessUnit{
-		DbName: config.DBUnit,
-	}
-
-	var existing models.BusinessUnit
-	err := db.Where("db_name = ?", unit.DbName).First(&existing).Error
-	if err != nil {
-		if err == gorm.ErrRecordNotFound {
-			if err := db.Create(&unit).Error; err != nil {
-				log.Fatalf("Failed to create unit: %v", err)
-			}
-		} else {
-			log.Fatalf("Unexpected DB error: %v", err)
-		}
-	}
 }
 
 func SeedCategory(db *gorm.DB) {
@@ -139,6 +120,35 @@ func SeedMenus(db *gorm.DB) error {
 				log.Println("Gagal insert menu:", menu.Name, err)
 			} else {
 				log.Println("Insert menu:", menu.Name)
+			}
+		}
+	}
+
+	utilities := models.Menu{Name: "Utilities", Path: "#", Icon: "Wrench", MenuOrder: 10}
+	if err := db.Where("name = ? AND path = ?", utilities.Name, utilities.Path).FirstOrCreate(&utilities).Error; err != nil {
+		return err
+	}
+	var availablePermissions []models.Permission
+	if err := db.Find(&availablePermissions).Error; err != nil {
+		return err
+	}
+	if len(availablePermissions) > 0 {
+		if err := db.Model(&utilities).Association("Permissions").Append(&availablePermissions); err != nil {
+			return err
+		}
+	}
+	utilitiesID := uint(utilities.ID)
+	utilityMenus := []models.Menu{
+		{Name: "Email Configuration", Path: "/wms/utilities/email-config", Icon: "Mail", MenuOrder: 1, ParentID: &utilitiesID},
+		{Name: "Forgot Password Email", Path: "/wms/utilities/forgot-password-email", Icon: "KeyRound", MenuOrder: 2, ParentID: &utilitiesID},
+	}
+	for _, menu := range utilityMenus {
+		if err := db.Where("name = ? AND path = ?", menu.Name, menu.Path).FirstOrCreate(&menu).Error; err != nil {
+			return err
+		}
+		if len(availablePermissions) > 0 {
+			if err := db.Model(&menu).Association("Permissions").Append(&availablePermissions); err != nil {
+				return err
 			}
 		}
 	}

@@ -155,7 +155,7 @@ func main() {
 		fmt.Println("✅ Connected to read-only report database")
 	}
 
-	err = migration.MigrateBusinessUnit(unitDB)
+	err = migration.MigrateWMS(unitDB)
 	if err != nil {
 		log.Fatalf("Failed to auto migrate unit database: %v", err)
 	} else {

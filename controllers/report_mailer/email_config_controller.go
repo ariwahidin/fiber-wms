@@ -2,6 +2,8 @@ package report_mailer
 
 import (
 	"crypto/tls"
+	"errors"
+	"fiber-app/models"
 	"fiber-app/models/report_mailer"
 	"fmt"
 	"net/smtp"
@@ -84,7 +86,6 @@ func (c *EmailConfigController) Create(ctx *fiber.Ctx) error {
 	if err := validate.Struct(emailConfigInput); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
 	}
-
 	userID := int(ctx.Locals("userID").(float64))
 
 	config := report_mailer.EmailConfig{
@@ -135,6 +136,16 @@ func (c *EmailConfigController) Update(ctx *fiber.Ctx) error {
 	validate := validator.New()
 	if err := validate.Struct(emailConfigInput); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+	}
+	if config.IsActive && !emailConfigInput.IsActive {
+		var selected models.ForgotPasswordConfig
+		err := c.DB.Where("id = ? AND email_config_id = ?", 1, config.ID).First(&selected).Error
+		if err == nil {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Konfigurasi ini sedang dipakai untuk forgot password. Pilih email pengganti terlebih dahulu."})
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Gagal memeriksa pemakaian konfigurasi email"})
+		}
 	}
 
 	userID := int(ctx.Locals("userID").(float64))
@@ -190,6 +201,11 @@ func (c *EmailConfigController) Delete(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"error": fmt.Sprintf("Config ini dipakai oleh %d report, hapus atau pindahkan report terlebih dahulu", reportCount),
 		})
+	}
+	var passwordConfigCount int64
+	c.DB.Model(&models.ForgotPasswordConfig{}).Where("email_config_id = ?", id).Count(&passwordConfigCount)
+	if passwordConfigCount > 0 {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Konfigurasi ini sedang dipakai untuk forgot password. Pilih email pengganti terlebih dahulu."})
 	}
 
 	if err := c.DB.Delete(&config).Error; err != nil {

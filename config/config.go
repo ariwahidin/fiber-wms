@@ -49,7 +49,10 @@ func LoadConfig() {
 	APP_PORT = getEnv("APP_PORT", "9000")
 
 	// JWT Configuration
-	JWTSecret = getEnv("JWT_SECRET", "wms_express_laravel_key_secret")
+	JWTSecret = getEnv("JWT_SECRET", "")
+	if len([]byte(JWTSecret)) < 32 {
+		log.Fatal("JWT_SECRET must be configured with at least 32 bytes")
+	}
 	JWTExpiration = getEnvAsInt("JWT_EXPIRATION", 86400)
 	N8NIntegrationToken = getEnv("N8N_INTEGRATION_TOKEN", "")
 	TMSExternalJobsEnabled = getEnvAsBool("TMS_EXTERNAL_JOBS_ENABLED", false)
@@ -66,8 +69,8 @@ func LoadConfig() {
 
 	// Cookie Configuration
 	CookieSecure = getEnvAsBool("COOKIE_SECURE", true)
-	CookieHTTPOnly = getEnvAsBool("COOKIE_HTTPONLY", false)
-	CookieSameSite = getEnv("COOKIE_SAMESITE", "None")
+	CookieHTTPOnly = true
+	CookieSameSite = getEnv("COOKIE_SAMESITE", "Lax")
 
 	// Load Allowed Origins
 	loadAllowedOrigins()
@@ -139,15 +142,27 @@ func SetupCORS(app *fiber.App) {
 	})
 }
 
+func IsAllowedOrigin(origin string) bool {
+	return origin != "" && allowedOrigins[origin]
+}
+
 func GetTokenCookie(token string) *fiber.Cookie {
 	return &fiber.Cookie{
 		Name:     "refresh_token",
 		Value:    token,
 		Expires:  time.Now().Add(24 * time.Hour),
-		HTTPOnly: CookieHTTPOnly,
+		HTTPOnly: true,
 		SameSite: CookieSameSite,
 		Path:     "/",
 		Secure:   CookieSecure,
+	}
+}
+
+func ClearTokenCookie() *fiber.Cookie {
+	return &fiber.Cookie{
+		Name: "refresh_token", Value: "", Path: "/", MaxAge: -1,
+		Expires: time.Unix(1, 0), HTTPOnly: true, SameSite: CookieSameSite,
+		Secure: CookieSecure,
 	}
 }
 

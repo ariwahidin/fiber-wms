@@ -13,14 +13,14 @@ import (
 )
 
 func Migrate(db *gorm.DB) error {
-	return db.AutoMigrate(
-	// &models.BusinessUnit{},
-	)
+	return db.AutoMigrate()
 }
 
-func MigrateBusinessUnit(db *gorm.DB) error {
+func MigrateWMS(db *gorm.DB) error {
 	if err := db.AutoMigrate(
 		&models.User{},
+		&models.ForgotPasswordConfig{},
+		&models.PasswordResetToken{},
 		&models.Role{},
 		&models.Permission{},
 		&models.Product{},

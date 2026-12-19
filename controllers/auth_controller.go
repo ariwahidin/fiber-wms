@@ -1,6 +1,8 @@
 package controllers
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fiber-app/config"
 	"fiber-app/database"
@@ -41,35 +43,26 @@ func (c *AuthController) IsLoggedIn(ctx *fiber.Ctx) error {
 }
 
 func (c *AuthController) Logout(ctx *fiber.Ctx) error {
-	sessionID, ok := ctx.Locals("sessionID").(string)
-	if !ok || sessionID == "" {
-		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-			"error": "invalid session",
-		})
-	}
-
 	now := time.Now()
-
-	result := c.DB.Model(&models.LoginLog{}).
-		Where("session_id = ? AND logout_at IS NULL", sessionID).
-		Update("logout_at", &now)
-	if result.RowsAffected == 0 {
-		fmt.Println("Warning: no login log found for session_id:", sessionID)
+	if raw := ctx.Cookies("refresh_token"); raw != "" {
+		claims := jwt.MapClaims{}
+		parser := jwt.NewParser(jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithIssuer("fiber-wms"), jwt.WithAudience("wms-app"))
+		if token, err := parser.ParseWithClaims(raw, claims, func(token *jwt.Token) (interface{}, error) {
+			if token.Method != jwt.SigningMethodHS256 {
+				return nil, fiber.ErrUnauthorized
+			}
+			return []byte(config.JWTSecret), nil
+		}); err == nil && token.Valid && claims["token_type"] == "refresh" {
+			if sessionID, ok := claims["session_id"].(string); ok && sessionID != "" {
+				var session models.UserSession
+				if db, dbErr := database.GetDBConnection(config.DBUnit); dbErr == nil && db.Where("session_id = ? AND is_active = ? AND refresh_token_hash = ?", sessionID, true, hashRefreshToken(raw)).First(&session).Error == nil {
+					db.Model(&session).Updates(map[string]interface{}{"is_active": false, "last_activity_at": now})
+					db.Model(&models.LoginLog{}).Where("session_id = ? AND logout_at IS NULL", sessionID).Update("logout_at", now)
+				}
+			}
+		}
 	}
-
-	var session models.UserSession
-	if err := c.DB.Where("session_id = ? AND is_active = ? AND expires_at > ?", sessionID, true, now).
-		First(&session).Error; err != nil {
-		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-			"error": "invalid session",
-		})
-	}
-
-	session.IsActive = false
-	session.LastActivityAt = now
-	c.DB.Save(&session)
-
-	ctx.Cookie(config.GetTokenCookie(""))
+	ctx.Cookie(config.ClearTokenCookie())
 
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
 		"success": true,
@@ -90,13 +83,11 @@ func Login(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"message": "Missing required fields"})
 	}
 
-	fmt.Println("Login attempt for email:", input.Email)
-	fmt.Println("User-Agent:", ctx.Get("User-Agent"))
+	input.Email = strings.TrimSpace(input.Email)
 
 	db, err := database.GetDBConnection(config.DBUnit)
 
 	if err != nil {
-		fmt.Println("Database connection error:", err)
 		return errInternalDB(ctx)
 	}
 
@@ -127,7 +118,7 @@ func Login(ctx *fiber.Ctx) error {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"message": "Invalid username or password"})
 		}
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"message": err.Error()})
+		return errInternalDB(ctx)
 	}
 
 	if err := bcrypt.CompareHashAndPassword([]byte(mUser.Password), []byte(input.Password)); err != nil {
@@ -136,16 +127,17 @@ func Login(ctx *fiber.Ctx) error {
 		failLog.UserID = &uid
 		failLog.FailureReason = &reason
 		db.Create(&failLog)
-		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"error": "invalid credentials"})
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"message": "Invalid username or password"})
 	}
 
 	// Check concurrent session conflict
 	var active models.UserSession
-	if err := db.Where("user_id = ? AND is_active = ?", mUser.ID, true).First(&active).Error; err == nil {
+	activeErr := db.Where("user_id = ? AND is_active = ? AND expires_at > ?", mUser.ID, true, now).First(&active).Error
+	if activeErr == nil {
 		conflict := models.LoginConflict{
 			ID:        uuid.NewString(),
 			UserID:    uint64(mUser.ID),
-			ExpiresAt: now.Add(24 * time.Hour),
+			ExpiresAt: now.Add(5 * time.Minute),
 		}
 		db.Create(&conflict)
 
@@ -160,10 +152,12 @@ func Login(ctx *fiber.Ctx) error {
 			"error": fmt.Sprintf("User already logged in on another device: %s, last activity at: %s",
 				active.DeviceID, active.LastActivityAt.Format("2006-01-02 15:04:05")),
 		})
+	} else if !errors.Is(activeErr, gorm.ErrRecordNotFound) {
+		return errInternalDB(ctx)
 	}
 
 	// New session
-	db.Create(&models.UserSession{
+	if err := db.Create(&models.UserSession{
 		UserID:         uint64(mUser.ID),
 		SessionID:      sessionID,
 		DeviceID:       device,
@@ -172,7 +166,9 @@ func Login(ctx *fiber.Ctx) error {
 		IsActive:       true,
 		LastActivityAt: now,
 		ExpiresAt:      now.Add(24 * time.Hour),
-	})
+	}).Error; err != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"message": "Failed to create login session"})
+	}
 
 	return LoginSuccess(sessionID, mUser, ctx)
 }
@@ -194,7 +190,7 @@ func LoginConfirm(ctx *fiber.Ctx) error {
 	}
 
 	var conflict models.LoginConflict
-	if err := db.Where("id = ?", req.ConflictID).First(&conflict).Error; err != nil {
+	if err := db.Where("id = ? AND expires_at > ?", req.ConflictID, time.Now()).First(&conflict).Error; err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"success": false,
 			"message": "conflict_id not found",
@@ -209,25 +205,25 @@ func LoginConfirm(ctx *fiber.Ctx) error {
 		})
 	}
 
-	// Invalidate all existing sessions
-	db.Model(&models.UserSession{}).
-		Where("user_id = ? AND is_active = 1", mUser.ID).
-		Update("is_active", false)
-
 	ip, ua, _, _, device := getClientInfo(ctx)
 	now := time.Now()
 	sessionID := uuid.New().String()
-
-	db.Create(&models.UserSession{
-		UserID:         uint64(mUser.ID),
-		SessionID:      sessionID,
-		IPAddress:      ip,
-		UserAgent:      ua,
-		IsActive:       true,
-		DeviceID:       device,
-		LastActivityAt: now,
-		ExpiresAt:      now.Add(24 * time.Hour),
+	err = db.Transaction(func(tx *gorm.DB) error {
+		claimed := tx.Model(&models.LoginConflict{}).Where("id = ? AND user_id = ? AND expires_at > ?", req.ConflictID, conflict.UserID, now).Update("expires_at", now)
+		if claimed.Error != nil {
+			return claimed.Error
+		}
+		if claimed.RowsAffected != 1 {
+			return gorm.ErrRecordNotFound
+		}
+		if err := tx.Model(&models.UserSession{}).Where("user_id = ? AND is_active = ?", mUser.ID, true).Updates(map[string]interface{}{"is_active": false, "last_activity_at": now}).Error; err != nil {
+			return err
+		}
+		return tx.Create(&models.UserSession{UserID: uint64(mUser.ID), SessionID: sessionID, IPAddress: ip, UserAgent: ua, IsActive: true, DeviceID: device, LastActivityAt: now, ExpiresAt: now.Add(24 * time.Hour)}).Error
 	})
+	if err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"success": false, "message": "Login challenge is invalid or expired"})
+	}
 
 	return LoginSuccess(sessionID, mUser, ctx)
 }
@@ -249,7 +245,7 @@ func GetSessionActive(ctx *fiber.Ctx) error {
 	}
 
 	var conflict models.LoginConflict
-	if err := db.Where("id = ?", req.ConflictID).First(&conflict).Error; err != nil {
+	if err := db.Where("id = ? AND expires_at > ?", req.ConflictID, time.Now()).First(&conflict).Error; err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"success": false,
 			"message": "conflict_id not found",
@@ -257,7 +253,7 @@ func GetSessionActive(ctx *fiber.Ctx) error {
 	}
 
 	var sessions []models.UserSession
-	if err := db.Where("user_id = ? AND is_active = ?", conflict.UserID, true).Find(&sessions).Error; err != nil {
+	if err := db.Where("user_id = ? AND is_active = ? AND expires_at > ?", conflict.UserID, true, time.Now()).Find(&sessions).Error; err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 			"success": false,
 			"message": "failed to fetch sessions",
@@ -272,45 +268,80 @@ func GetSessionActive(ctx *fiber.Ctx) error {
 }
 
 func RefreshToken(ctx *fiber.Ctx) error {
-	tokenString := ctx.Cookies("refresh_token")
-	if tokenString == "" {
-		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
-			"message": "Unauthorized - refresh token not found",
-		})
+	raw := ctx.Cookies("refresh_token")
+	if raw == "" {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"message": "Unauthorized"})
 	}
-
-	token, err := jwt.Parse(tokenString, func(t *jwt.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
+	claims := jwt.MapClaims{}
+	parser := jwt.NewParser(jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}), jwt.WithIssuer("fiber-wms"), jwt.WithAudience("wms-app"))
+	token, err := parser.ParseWithClaims(raw, claims, func(token *jwt.Token) (interface{}, error) {
+		if token.Method != jwt.SigningMethodHS256 {
+			return nil, fiber.ErrUnauthorized
 		}
 		return []byte(config.JWTSecret), nil
 	})
-	if err != nil || !token.Valid {
+	if err != nil || token == nil || !token.Valid || claims["token_type"] != "refresh" {
+		ctx.Cookie(config.ClearTokenCookie())
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"message": "Unauthorized"})
+	}
+	userID, ok := claims["user_id"].(float64)
+	sessionID, sessionOK := claims["session_id"].(string)
+	if !ok || userID <= 0 || !sessionOK || sessionID == "" {
 		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"message": "Unauthorized"})
 	}
 
-	claims, ok := token.Claims.(jwt.MapClaims)
-	if !ok {
+	db, err := database.GetDBConnection(config.DBUnit)
+	if err != nil {
+		return errInternalDB(ctx)
+	}
+	now := time.Now()
+	var session models.UserSession
+	if err := db.Where("user_id = ? AND session_id = ? AND is_active = ? AND expires_at > ?", uint64(userID), sessionID, true, now).First(&session).Error; err != nil {
+		ctx.Cookie(config.ClearTokenCookie())
 		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"message": "Unauthorized"})
 	}
+	oldHash := hashRefreshToken(raw)
+	if session.RefreshTokenHash != "" && session.RefreshTokenHash != oldHash {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"message": "Refresh token has already been rotated"})
+	}
 
-	newToken := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"userID": claims["userID"],
-		"unit":   claims["unit"],
-		"exp":    time.Now().Add(15 * time.Second).Unix(),
-	})
-
-	newTokenString, err := newToken.SignedString([]byte(config.JWTSecret))
+	var user models.User
+	if err := db.Preload("Roles").First(&user, uint(userID)).Error; err != nil {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"message": "Unauthorized"})
+	}
+	permissionIDs, err := fetchPermissionIDs(db, user.ID)
+	if err != nil {
+		return errInternalDB(ctx)
+	}
+	menus, err := fetchMenus(db, permissionIDs)
+	if err != nil {
+		return errInternalDB(ctx)
+	}
+	permissions, err := fetchPermissionStrings(db, user.ID)
+	if err != nil {
+		return errInternalDB(ctx)
+	}
+	roles := make([]string, 0, len(user.Roles))
+	for _, role := range user.Roles {
+		roles = append(roles, role.Name)
+	}
+	accessToken, nextRefreshToken, err := generateTokenPair(user.ID, sessionID, permissions, roles)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"message": "Failed to generate token"})
 	}
-
-	fmt.Println("newTokenString:", newTokenString)
-
+	claim := db.Model(&models.UserSession{}).Where("id = ? AND is_active = ? AND expires_at > ? AND refresh_token_hash = ?", session.ID, true, now, session.RefreshTokenHash).
+		Update("refresh_token_hash", hashRefreshToken(nextRefreshToken))
+	if claim.Error != nil {
+		return errInternalDB(ctx)
+	}
+	if claim.RowsAffected != 1 {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{"message": "Refresh token has already been rotated"})
+	}
+	ctx.Cookie(config.GetTokenCookie(nextRefreshToken))
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
-		"success":      true,
-		"message":      "Token refreshed successfully",
-		"access_token": newTokenString,
+		"success": true, "message": "Token refreshed successfully", "x_token": accessToken,
+		"user":        fiber.Map{"id": user.ID, "email": user.Email, "username": user.Username, "name": user.Name, "base_url": user.BaseRoute, "unit": config.DBUnit, "roles": user.Roles},
+		"permissions": permissions, "menus": buildMenuResponse(menus),
 	})
 }
 
@@ -334,7 +365,6 @@ func LoginSuccess(sessionID string, mUser models.User, ctx *fiber.Ctx) error {
 	permissionIDs, err := fetchPermissionIDs(db, mUser.ID)
 	if err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error":   err.Error(),
 			"message": "Failed to get permissions",
 		})
 	}
@@ -376,7 +406,6 @@ func LoginSuccess(sessionID string, mUser models.User, ctx *fiber.Ctx) error {
 	mr := <-menuCh
 	if mr.err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error":   mr.err.Error(),
 			"message": "Failed to get menus",
 		})
 	}
@@ -384,7 +413,6 @@ func LoginSuccess(sessionID string, mUser models.User, ctx *fiber.Ctx) error {
 	rr := <-roleCh
 	if rr.err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error":   rr.err.Error(),
 			"message": "Failed to get user roles",
 		})
 	}
@@ -392,7 +420,6 @@ func LoginSuccess(sessionID string, mUser models.User, ctx *fiber.Ctx) error {
 	pr := <-permStrCh
 	if pr.err != nil {
 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error":   pr.err.Error(),
 			"message": "Failed to get permission strings",
 		})
 	}
@@ -405,7 +432,12 @@ func LoginSuccess(sessionID string, mUser models.User, ctx *fiber.Ctx) error {
 
 	accessToken, refreshToken, err := generateTokenPair(mUser.ID, sessionID, pr.perms, roleNames)
 	if err != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"message": err.Error()})
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"message": "Failed to generate authentication tokens"})
+	}
+	result := db.Model(&models.UserSession{}).Where("user_id = ? AND session_id = ? AND is_active = ?", mUser.ID, sessionID, true).
+		Update("refresh_token_hash", hashRefreshToken(refreshToken))
+	if result.Error != nil || result.RowsAffected != 1 {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"message": "Failed to secure login session"})
 	}
 	ctx.Cookie(config.GetTokenCookie(refreshToken))
 
@@ -510,24 +542,31 @@ func createLoginLog(db *gorm.DB, sessionID string, mUser models.User, ctx *fiber
 
 // generateTokenPair membuat access token (berisi permissions & roles) dan refresh token
 func generateTokenPair(userID interface{}, sessionID string, permissions []string, roles []string) (accessToken, refreshToken string, err error) {
-	expiry := time.Now().Add(24 * time.Hour).Unix()
+	now := time.Now()
 	secret := []byte(config.JWTSecret)
 
 	access := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"user_id":     userID,
 		"session_id":  sessionID,
-		"permissions": permissions, // ["supplier:read", "inbound:create", ...]
-		"roles":       roles,       // ["SUPERADMIN"] — untuk bypass di middleware
-		"exp":         expiry,
-		"unit":        config.DBUnit,
+		"permissions": permissions,
+		"roles":       roles,
+		"token_type":  "access",
+		"iss":         "fiber-wms",
+		"aud":         "wms-app",
+		"iat":         now.Unix(),
+		"exp":         now.Add(15 * time.Minute).Unix(),
 		"jti":         uuid.NewString(),
 	})
 
 	refresh := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
-		"user_id": userID,
-		"unit":    config.DBUnit,
-		"exp":     expiry,
-		"jti":     uuid.NewString(),
+		"user_id":    userID,
+		"session_id": sessionID,
+		"token_type": "refresh",
+		"iss":        "fiber-wms",
+		"aud":        "wms-app",
+		"iat":        now.Unix(),
+		"exp":        now.Add(24 * time.Hour).Unix(),
+		"jti":        uuid.NewString(),
 	})
 
 	if accessToken, err = access.SignedString(secret); err != nil {
@@ -537,6 +576,11 @@ func generateTokenPair(userID interface{}, sessionID string, permissions []strin
 		return "", "", fmt.Errorf("failed to generate refresh token")
 	}
 	return
+}
+
+func hashRefreshToken(token string) string {
+	hash := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(hash[:])
 }
 
 func buildMenuResponse(menus []models.Menu) []map[string]interface{} {

@@ -1,8 +1,7 @@
 package database
 
 import (
-	"fmt"
-	"os"
+	"fiber-app/config"
 	"reflect"
 
 	"github.com/gofiber/fiber/v2"
@@ -11,12 +10,9 @@ import (
 
 func InjectDBMiddleware(controller interface{}) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		dbName, ok := c.Locals("unit").(string)
-
-		fmt.Println("Environment: ", dbName)
-
-		if !ok || dbName == "" {
-			return fiber.NewError(fiber.StatusInternalServerError, "database name not found in context")
+		dbName, _ := c.Locals("unit").(string)
+		if dbName == "" {
+			dbName = config.DBUnit
 		}
 
 		db, err := GetDBConnection(dbName)
@@ -48,9 +44,9 @@ func InjectDBMiddleware(controller interface{}) fiber.Handler {
 
 func InjectQueryDBMiddleware(controller interface{}) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		dbName, ok := c.Locals("unit").(string)
-		if !ok || dbName == "" {
-			return fiber.NewError(fiber.StatusInternalServerError, "database name not found in context")
+		dbName, _ := c.Locals("unit").(string)
+		if dbName == "" {
+			dbName = config.DBUnit
 		}
 
 		// Pakai GetDBConnection yang sama
@@ -81,8 +77,7 @@ func InjectQueryDBMiddleware(controller interface{}) fiber.Handler {
 
 func InjectDBMiddlewareFromEnv(controller interface{}) fiber.Handler {
 	return func(c *fiber.Ctx) error {
-		// Ambil nama database dari env, misal "DB_NAME"
-		dbName := os.Getenv("DB_UNIT")
+		dbName := config.DBUnit
 
 		db, err := GetDBConnection(dbName)
 		if err != nil {
