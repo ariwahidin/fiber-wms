@@ -147,7 +147,7 @@ func (c *MobileInventoryController) GetItemsByLocationAndBarcode(ctx *fiber.Ctx)
 				return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"success": false, "error": "EAN is not registered in UOM conversion"})
 			}
 			if strings.Contains(strings.ToLower(err.Error()), "ambiguous") {
-				return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{"success": false, "error": err.Error()})
+				return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": err.Error()})
 			}
 			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "error": err.Error()})
 		}
@@ -1096,48 +1096,58 @@ func (c *MobileInventoryController) GetInventoryByItem(ctx *fiber.Ctx) error {
 
 	var inventories []resultInventory
 	uomRepo := repositories.NewUomRepository(c.DB)
+	req.Barcode = strings.TrimSpace(req.Barcode)
+	uomConv, lookupErr := findInventoryTransferUomConversion(c.DB, req.Barcode, "")
 
-	// ── Coba lookup sebagai EAN dulu via uom_conversion ───────────────────────
-	uomConv, err := uomRepo.GetUomConversionByEan(req.Barcode)
+	if lookupErr == nil {
+		var product models.Product
+		if err := c.DB.Where("item_code = ?", uomConv.ItemCode).First(&product).Error; err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "error": err.Error()})
+		}
 
-	if err == nil && uomConv.BaseEan != "" {
-		// ── EAN mode: barcode ditemukan di uom_conversion ─────────────────────
-		if err := c.DB.
-			Table("inventories").
+		conversion, err := uomRepo.ConversionQty(product.ItemCode, 1, uomConv.FromUom)
+		if err != nil || conversion.Rate <= 0 || math.IsNaN(conversion.Rate) || math.IsInf(conversion.Rate, 0) {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "Invalid UOM conversion for scanned EAN"})
+		}
+
+		baseEAN := strings.TrimSpace(product.Barcode)
+		if baseEAN == "" {
+			baseEAN = strings.TrimSpace(product.GMC)
+		}
+		if baseEAN == "" {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": "Base product EAN is not configured"})
+		}
+
+		if err := c.DB.Table("inventories").
 			Select(`inventories.*,
 				inventories.qty_available / ? AS qty_display,
 				? AS uom_display,
 				? AS ean_display,
 				COALESCE(products.item_name, '') AS item_name`,
-				uomConv.Rate, uomConv.Uom, req.Barcode).
+				conversion.Rate, uomConv.FromUom, req.Barcode).
 			Joins("LEFT JOIN products ON products.item_code = inventories.item_code").
-			Where("inventories.barcode = ? AND inventories.qty_available > 0", uomConv.BaseEan).
+			Where("inventories.item_code = ? AND inventories.barcode = ? AND inventories.qty_available > 0", product.ItemCode, baseEAN).
 			Find(&inventories).Error; err != nil {
-			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-				"success": false,
-				"error":   err.Error(),
-			})
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "error": err.Error()})
 		}
-	} else {
-		// ── Item code / base EAN mode: fallback langsung ke inventories ───────
-		if err := c.DB.
-			Table("inventories").
+	} else if errors.Is(lookupErr, gorm.ErrRecordNotFound) {
+		// Keep item-code and base-EAN searches working when no conversion EAN matches.
+		if err := c.DB.Table("inventories").
 			Select(`inventories.*,
 				inventories.qty_available AS qty_display,
-				products.uom AS uom_display,
+				COALESCE(products.uom, inventories.uom) AS uom_display,
 				inventories.barcode AS ean_display,
 				COALESCE(products.item_name, '') AS item_name`).
 			Joins("LEFT JOIN products ON products.item_code = inventories.item_code").
-			Where("(inventories.barcode = ? OR inventories.item_code = ?) AND inventories.qty_available > 0",
-				req.Barcode, req.Barcode).
+			Where("(inventories.barcode = ? OR inventories.item_code = ?) AND inventories.qty_available > 0", req.Barcode, req.Barcode).
 			Find(&inventories).Error; err != nil {
-			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-				"success": false,
-				"error":   err.Error(),
-			})
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "error": err.Error()})
 		}
+	} else if strings.Contains(strings.ToLower(lookupErr.Error()), "ambiguous") {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "error": lookupErr.Error()})
+	} else {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "error": lookupErr.Error()})
 	}
-
 	if len(inventories) == 0 {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{
 			"success": false,

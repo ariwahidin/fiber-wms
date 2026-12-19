@@ -121,6 +121,7 @@ func (c *CategoryController) UpdateCategory(ctx *fiber.Ctx) error {
 		c.DB.Model(&models.Product{}).Where("category = ?", category.Code).Updates(map[string]interface{}{
 			"category": newCode,
 		})
+		c.DB.Model(&models.SubCategory{}).Where("category_code = ?", category.Code).Update("category_code", newCode)
 	}
 
 	userID := int(ctx.Locals("userID").(float64))
@@ -160,6 +161,13 @@ func (c *CategoryController) DeleteCategory(ctx *fiber.Ctx) error {
 	}
 	if usageCount > 0 {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Category is still used by existing products"})
+	}
+	var subCategoryCount int64
+	if err := c.DB.Model(&models.SubCategory{}).Where("category_code = ?", category.Code).Count(&subCategoryCount).Error; err != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+	}
+	if subCategoryCount > 0 {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Category still has sub-categories; delete them first"})
 	}
 
 	if err := c.DB.Delete(&category).Error; err != nil {

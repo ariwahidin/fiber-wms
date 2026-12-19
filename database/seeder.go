@@ -128,6 +128,7 @@ func SeedMenus(db *gorm.DB) error {
 		{Name: "Service Moda", Path: "/wms/master/service-moda", Icon: "Truck", MenuOrder: 5, ParentID: &parentID},
 		{Name: "Service Type", Path: "/wms/master/service-type", Icon: "List", MenuOrder: 6, ParentID: &parentID},
 		{Name: "Charge UOM", Path: "/wms/master/charge-uom", Icon: "Ruler", MenuOrder: 7, ParentID: &parentID},
+		{Name: "Item Sub Category", Path: "/wms/master/sub-category", Icon: "Ruler", MenuOrder: 8, ParentID: &parentID},
 	}
 
 	for _, menu := range menus {

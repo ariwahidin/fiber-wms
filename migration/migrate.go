@@ -66,6 +66,7 @@ func MigrateBusinessUnit(db *gorm.DB) error {
 		&models.OutboundSerial{},
 		&models.OutboundPacking{},
 		&models.Category{},
+		&models.SubCategory{},
 		&models.TransactionHistory{},
 		&models.UomConversion{},
 		&models.Division{},

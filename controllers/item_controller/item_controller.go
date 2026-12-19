@@ -3,6 +3,7 @@ package item_controller
 import (
 	"errors"
 	"fiber-app/models"
+	"fiber-app/repositories"
 	"fmt"
 	"math"
 	"strconv"
@@ -46,6 +47,7 @@ type productInputStruct struct {
 	Group        string  `json:"group"`
 	QtyPerCarton int     `json:"qty_per_carton"`
 	Category     string  `json:"category"`
+	SubCategory  string  `json:"sub_category"`
 	Serial       string  `json:"serial" validate:"required,min=1"`
 	Waranty      string  `json:"waranty" validate:"required,min=1"`
 	Adaptor      string  `json:"adaptor" validate:"required,min=1"`
@@ -53,6 +55,8 @@ type productInputStruct struct {
 	Uom          string  `json:"uom" validate:"required,min=1"`
 	OwnerCode    string  `json:"owner_code" validate:"required,min=3"`
 	UserDef1     string  `json:"user_def1"`
+	UserDef2     string  `json:"user_def2"`
+	UserDef3     string  `json:"user_def3"`
 
 	// Additional fields
 	ItemCode2       string  `json:"item_code2"`
@@ -95,6 +99,9 @@ func (c *ProductController) CreateProduct(ctx *fiber.Ctx) error {
 		if count > 0 {
 			return fmt.Errorf("Item code already exists")
 		}
+		if err := validateSubCategory(tx, product.Category, product.SubCategory); err != nil {
+			return err
+		}
 		if err := tx.Create(&product).Error; err != nil {
 			return err
 		}
@@ -124,8 +131,8 @@ func (c *ProductController) GetProductByID(ctx *fiber.Ctx) error {
 }
 
 func (c *ProductController) LookupProduct(ctx *fiber.Ctx) error {
-	barcode := ctx.Query("barcode")
-	sku := ctx.Query("sku")
+	barcode := strings.TrimSpace(ctx.Query("barcode"))
+	sku := strings.TrimSpace(ctx.Query("sku"))
 
 	if barcode == "" && sku == "" {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "barcode or sku query param is required"})
@@ -133,17 +140,58 @@ func (c *ProductController) LookupProduct(ctx *fiber.Ctx) error {
 
 	var product models.Product
 	var err error
+	var scannedUom string
 	if sku != "" {
 		err = c.DB.Where("item_code = ?", sku).First(&product).Error
 	} else {
-		err = c.DB.Where("barcode = ?", barcode).First(&product).Error
+		err = c.DB.Where("barcode = ? OR gmc = ?", barcode, barcode).First(&product).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			var conversions []models.UomConversion
+			if conversionErr := c.DB.Where("ean = ?", barcode).Order("id ASC").Limit(2).Find(&conversions).Error; conversionErr != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to look up EAN"})
+			}
+			if len(conversions) > 1 {
+				return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "EAN is assigned to multiple UOM conversions"})
+			}
+			if len(conversions) == 1 {
+				scannedUom = conversions[0].FromUom
+				err = c.DB.Where("item_code = ?", conversions[0].ItemCode).First(&product).Error
+			}
+		}
 	}
 
 	if err != nil {
 		return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"success": false, "message": "Product not found"})
 	}
 
-	return ctx.JSON(fiber.Map{"success": true, "data": product})
+	if scannedUom == "" {
+		scannedUom = product.Uom
+	}
+	conversionRate := 1.0
+	if scannedUom != "" && !strings.EqualFold(scannedUom, product.Uom) {
+		conversion, conversionErr := repositories.NewUomRepository(c.DB).ConversionQty(product.ItemCode, 1, scannedUom)
+		if conversionErr != nil || conversion.Rate <= 0 || math.IsNaN(conversion.Rate) || math.IsInf(conversion.Rate, 0) {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Invalid UOM conversion for scanned EAN"})
+		}
+		conversionRate = conversion.Rate
+	}
+
+	type productLookupResult struct {
+		models.Product
+		ScanUom        string  `json:"scan_uom"`
+		BaseUom        string  `json:"base_uom"`
+		ConversionRate float64 `json:"conversion_rate"`
+	}
+
+	return ctx.JSON(fiber.Map{
+		"success": true,
+		"data": productLookupResult{
+			Product:        product,
+			ScanUom:        scannedUom,
+			BaseUom:        product.Uom,
+			ConversionRate: conversionRate,
+		},
+	})
 }
 
 func (c *ProductController) UpdateProduct(ctx *fiber.Ctx) error {
@@ -181,6 +229,9 @@ func (c *ProductController) UpdateProduct(ctx *fiber.Ctx) error {
 		var uom models.Uom
 		if err := tx.Where("code = ?", input.Uom).First(&uom).Error; err != nil {
 			return fmt.Errorf("UOM '%s' not found", input.Uom)
+		}
+		if err := validateSubCategory(tx, input.Category, input.SubCategory); err != nil {
+			return err
 		}
 
 		// Completed inbound history prevents changing the product identity/base UOM,
@@ -475,6 +526,14 @@ func (c *ProductController) CreateProductFromExcelFile(ctx *fiber.Ctx) error {
 			input.EANSet = stringPtr(strings.ToUpper(cell(35)))
 			input.EANPack = stringPtr(strings.ToUpper(cell(36)))
 		}
+		// New optional fields are appended after package EANs. Older workbooks
+		// remain valid and simply leave these values unchanged/blank.
+		if len(rows[0]) >= 41 {
+			input.SubCategory = cell(37)
+			input.UserDef1 = cell(38)
+			input.UserDef2 = cell(39)
+			input.UserDef3 = cell(40)
+		}
 
 		if input.ItemName == "" || input.GMC == "" || input.Serial == "" || input.Waranty == "" || input.Adaptor == "" || input.ManualBook == "" || input.Uom == "" || input.OwnerCode == "" {
 			result.ErrorCount++
@@ -494,6 +553,11 @@ func (c *ProductController) CreateProductFromExcelFile(ctx *fiber.Ctx) error {
 			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: UOM '%s' not found", rowNum, input.Uom))
 			continue
 		}
+		if err := validateSubCategory(tx, input.Category, input.SubCategory); err != nil {
+			result.ErrorCount++
+			result.ErrorMessages = append(result.ErrorMessages, fmt.Sprintf("Row %d: %s", rowNum, err.Error()))
+			continue
+		}
 
 		input.CBM = calculateCBM(input.Width, input.Length, input.Height)
 		var existingProduct models.Product
@@ -504,6 +568,10 @@ func (c *ProductController) CreateProductFromExcelFile(ctx *fiber.Ctx) error {
 			candidate := productFromInput(input, userID)
 			if isExisting {
 				product := existingProduct
+				if len(rows[0]) < 41 {
+					candidate.SubCategory = product.SubCategory
+					candidate.UserDef1, candidate.UserDef2, candidate.UserDef3 = product.UserDef1, product.UserDef2, product.UserDef3
+				}
 
 				// Old templates preserve fields that were not part of their schema.
 				if len(rows[0]) < 30 {
@@ -756,8 +824,8 @@ func productFromInput(in productInputStruct, userID int) models.Product {
 		ItemCode: in.ItemCode, ItemName: in.ItemName, UnitModel: in.UnitModel, CBM: in.CBM, Barcode: in.GMC, GMC: in.GMC,
 		EANCarton: stringValue(in.EANCarton), EANGross: stringValue(in.EANGross), EANBox: stringValue(in.EANBox), EANDozen: stringValue(in.EANDozen), EANCase: stringValue(in.EANCase), EANSet: stringValue(in.EANSet), EANPack: stringValue(in.EANPack),
 		Width: in.Width, Length: in.Length, Height: in.Height, Weight: in.Weight, Color: in.Color, Group: in.Group, QtyPerCarton: in.QtyPerCarton,
-		Category: in.Category, HasSerial: in.Serial, HasWaranty: in.Waranty, HasAdaptor: in.Adaptor, ManualBook: in.ManualBook, Uom: in.Uom, OwnerCode: in.OwnerCode,
-		UserDef1: in.UserDef1, ItemCode2: in.ItemCode2, ItemCode3: in.ItemCode3, PcsPeBox: in.PcsPeBox, PcsPerDozen: in.PcsPerDozen,
+		Category: in.Category, SubCategory: in.SubCategory, HasSerial: in.Serial, HasWaranty: in.Waranty, HasAdaptor: in.Adaptor, ManualBook: in.ManualBook, Uom: in.Uom, OwnerCode: in.OwnerCode,
+		UserDef1: in.UserDef1, UserDef2: in.UserDef2, UserDef3: in.UserDef3, ItemCode2: in.ItemCode2, ItemCode3: in.ItemCode3, PcsPeBox: in.PcsPeBox, PcsPerDozen: in.PcsPerDozen,
 		PcsPerSet: in.PcsPerSet, PcsPerPack: in.PcsPerPack, PcsPerCase: in.PcsPerCase, PcsPerGross: in.PcsPerGross,
 		CbmPerCarton: in.CbmPerCarton, CbmPerPcs: in.CbmPerPcs, TonagePerCarton: in.TonagePerCarton, TonagePerPcs: in.TonagePerPcs, CreatedBy: userID,
 	}
@@ -767,9 +835,9 @@ func productUpdateMap(p models.Product, userID int) map[string]interface{} {
 	return map[string]interface{}{
 		"item_code": p.ItemCode, "item_name": p.ItemName, "unit_model": p.UnitModel, "cbm": p.CBM, "gmc": p.GMC, "barcode": p.GMC,
 		"ean_carton": p.EANCarton, "ean_gross": p.EANGross, "ean_box": p.EANBox, "ean_dozen": p.EANDozen, "ean_case": p.EANCase, "ean_set": p.EANSet, "ean_pack": p.EANPack,
-		"group": p.Group, "category": p.Category, "width": p.Width, "length": p.Length, "height": p.Height, "weight": p.Weight, "color": p.Color,
+		"group": p.Group, "category": p.Category, "sub_category": p.SubCategory, "width": p.Width, "length": p.Length, "height": p.Height, "weight": p.Weight, "color": p.Color,
 		"qty_per_carton": p.QtyPerCarton, "has_serial": p.HasSerial, "has_waranty": p.HasWaranty, "has_adaptor": p.HasAdaptor, "manual_book": p.ManualBook,
-		"uom": p.Uom, "owner_code": p.OwnerCode, "user_def1": p.UserDef1, "item_code2": p.ItemCode2, "item_code3": p.ItemCode3,
+		"uom": p.Uom, "owner_code": p.OwnerCode, "user_def1": p.UserDef1, "user_def2": p.UserDef2, "user_def3": p.UserDef3, "item_code2": p.ItemCode2, "item_code3": p.ItemCode3,
 		"pcs_pe_box": p.PcsPeBox, "pcs_per_dozen": p.PcsPerDozen, "pcs_per_set": p.PcsPerSet, "pcs_per_pack": p.PcsPerPack, "pcs_per_case": p.PcsPerCase, "pcs_per_gross": p.PcsPerGross,
 		"cbm_per_carton": p.CbmPerCarton, "cbm_per_pcs": p.CbmPerPcs, "tonage_per_carton": p.TonagePerCarton, "tonage_per_pcs": p.TonagePerPcs,
 		"updated_at": time.Now(), "updated_by": userID,

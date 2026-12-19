@@ -48,6 +48,14 @@ func SetupProductRoutes(app *fiber.App) {
 	apiCategory.Put("/:id", categoryController.UpdateCategory)
 	apiCategory.Delete("/:id", categoryController.DeleteCategory)
 
+	subCategoryController := &SubCategoryController{}
+	apiSubCategory := app.Group(config.MAIN_ROUTES+"/sub-categories", middleware.AuthMiddleware)
+	apiSubCategory.Use(database.InjectDBMiddleware(subCategoryController))
+	apiSubCategory.Get("/", subCategoryController.GetAll)
+	apiSubCategory.Post("/", subCategoryController.Create)
+	apiSubCategory.Put("/:id", subCategoryController.Update)
+	apiSubCategory.Delete("/:id", subCategoryController.Delete)
+
 	(&ItemPackagingController{}).SetupRoutes(app)
 
 }

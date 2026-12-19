@@ -32,6 +32,7 @@ type Product struct {
 	CBM             float64 `json:"cbm"`
 	Group           string  `json:"group"`
 	Category        string  `json:"category"`
+	SubCategory     string  `json:"sub_category"`
 	HasWaranty      string  `json:"has_waranty" gorm:"default:'N'"`
 	HasSerial       string  `json:"has_serial" gorm:"default:'N'"`
 	ManualBook      string  `json:"manual_book" gorm:"default:'N'"`

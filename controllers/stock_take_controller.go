@@ -5,6 +5,7 @@ import (
 	"fiber-app/models"
 	"fiber-app/repositories"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -1683,6 +1684,9 @@ func (c *StockTakeController) ScanStockTake(ctx *fiber.Ctx) error {
 	if err := ctx.BodyParser(&input); err != nil {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Bad request"})
 	}
+	input.Location = strings.TrimSpace(input.Location)
+	input.Barcode = strings.TrimSpace(input.Barcode)
+	input.Sku = strings.TrimSpace(input.Sku)
 
 	if input.DivisionCode == "" {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Please select a division before scanning"})
@@ -1737,31 +1741,77 @@ func (c *StockTakeController) ScanStockTake(ctx *fiber.Ctx) error {
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Location : " + input.Location + " does not match with session id : " + stockTake.Code})
 	}
 
-	// QR mode -> validate by SKU (item_code). EAN mode -> validate by barcode.
 	var product models.Product
-	var lookupErr error
 	if input.Sku != "" {
-		lookupErr = c.DB.Where("item_code = ?", input.Sku).First(&product).Error
-	} else {
-		lookupErr = c.DB.Where("barcode = ?", input.Barcode).First(&product).Error
-	}
-	if lookupErr != nil {
-		identifier := input.Sku
-		if identifier == "" {
-			identifier = input.Barcode
+		if err := c.DB.Where("item_code = ?", strings.TrimSpace(input.Sku)).First(&product).Error; err != nil {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": fmt.Sprintf("Product not found for SKU: %s", input.Sku)})
 		}
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"success": false,
-			"message": fmt.Sprintf("Product not found for SKU/Barcode: %s", identifier),
-		})
+	} else {
+		err := c.DB.Where("barcode = ? OR gmc = ?", input.Barcode, input.Barcode).First(&product).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			var conversions []models.UomConversion
+			if conversionErr := c.DB.Where("ean = ?", input.Barcode).Order("id ASC").Limit(2).Find(&conversions).Error; conversionErr != nil {
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to look up scanned EAN"})
+			}
+			if len(conversions) > 1 {
+				return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Scanned EAN is assigned to multiple UOM conversions"})
+			}
+			if len(conversions) == 0 {
+				return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": fmt.Sprintf("Product not found for SKU/Barcode: %s", input.Barcode)})
+			}
+			if err := c.DB.Where("item_code = ?", conversions[0].ItemCode).First(&product).Error; err != nil {
+				return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": fmt.Sprintf("Product not found for scanned EAN: %s", input.Barcode)})
+			}
+		} else if err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to look up product"})
+		}
 	}
 
-	// If scan came from QR (SKU-based), fall back barcode field to product's EAN.
-	barcode := input.Barcode
+	barcode := strings.TrimSpace(input.Barcode)
 	if barcode == "" {
-		barcode = product.Barcode
+		barcode = strings.TrimSpace(product.Barcode)
+		if barcode == "" {
+			barcode = strings.TrimSpace(product.GMC)
+		}
 	}
 
+	conversionRate := 1.0
+	scannedUom := product.Uom
+	if barcode != "" {
+		var conversions []models.UomConversion
+		if err := c.DB.Where("item_code = ? AND ean = ?", product.ItemCode, barcode).Order("id ASC").Limit(2).Find(&conversions).Error; err != nil {
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to resolve UOM conversion"})
+		}
+		if len(conversions) > 1 {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Scanned EAN has multiple UOM conversions for this item"})
+		}
+		if len(conversions) == 1 {
+			if input.QrRaw != "" {
+				// Quantities parsed from QR labels already represent base-unit contents.
+				scannedUom = product.Uom
+			} else {
+				scannedUom = conversions[0].FromUom
+			}
+			if input.QrRaw == "" && !strings.EqualFold(scannedUom, product.Uom) {
+				converted, err := repositories.NewUomRepository(c.DB).ConversionQty(product.ItemCode, float64(input.Qty), scannedUom)
+				if err != nil {
+					return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "UOM conversion failed: " + err.Error()})
+				}
+				conversionRate = converted.Rate
+			}
+		} else if !strings.EqualFold(barcode, product.Barcode) && !strings.EqualFold(barcode, product.GMC) {
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Scanned EAN is not registered for the selected item"})
+		}
+	}
+
+	if conversionRate <= 0 || math.IsNaN(conversionRate) || math.IsInf(conversionRate, 0) {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Invalid UOM conversion rate"})
+	}
+	convertedQty := float64(input.Qty) * conversionRate
+	if math.IsNaN(convertedQty) || math.IsInf(convertedQty, 0) || math.Abs(convertedQty-math.Round(convertedQty)) > 1e-8 {
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Converted count must be a whole number in the item's base UOM"})
+	}
+	countedQty := int(math.Round(convertedQty))
 	stockTakeBarcode := models.StockTakeBarcode{
 		StockTakeID:  stockTake.ID,
 		DivisionCode: input.DivisionCode,
@@ -1770,7 +1820,7 @@ func (c *StockTakeController) ScanStockTake(ctx *fiber.Ctx) error {
 		Sku:          product.ItemCode,
 		LotNumber:    input.LotNumber,
 		CartonNumber: input.CartonNumber,
-		CountedQty:   input.Qty,
+		CountedQty:   countedQty,
 		QrRaw:        input.QrRaw,
 		ItemID:       product.ID,
 		CreatedBy:    int(ctx.Locals("userID").(float64)),
@@ -1793,7 +1843,11 @@ func (c *StockTakeController) ScanStockTake(ctx *fiber.Ctx) error {
 
 	c.DB.Preload("Product").First(&stockTakeBarcode, stockTakeBarcode.ID)
 
-	return ctx.JSON(fiber.Map{"success": true, "message": "Scan recorded successfully", "data": stockTakeBarcode})
+	message := "Scan recorded successfully"
+	if !strings.EqualFold(scannedUom, product.Uom) {
+		message = fmt.Sprintf("Scan recorded: %d %s converted to %d %s", input.Qty, scannedUom, countedQty, product.Uom)
+	}
+	return ctx.JSON(fiber.Map{"success": true, "message": message, "data": stockTakeBarcode})
 }
 func (c *StockTakeController) GetStockTakeBarcodeByCode(ctx *fiber.Ctx) error {
 	code := ctx.Params("code")
