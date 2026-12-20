@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -183,7 +184,45 @@ func (h *ShippingController) GetSuratJalanListByOrderNo(c *fiber.Ctx) error {
 	if err := h.DB.Where("order_no = ?", orderNo).Order("id DESC").Find(&rows).Error; err != nil {
 		return sjError(c, 500, "Failed to get SJ list", err)
 	}
-	return c.JSON(fiber.Map{"success": true, "data": rows})
+	type sjListRow struct {
+		models.SuratJalanHeader
+		ShipmentIDs []string `json:"shipment_ids"`
+	}
+	result := make([]sjListRow, 0, len(rows))
+	byID := make(map[uint64]int, len(rows))
+	for _, row := range rows {
+		byID[row.ID] = len(result)
+		result = append(result, sjListRow{SuratJalanHeader: row, ShipmentIDs: []string{}})
+	}
+	if len(rows) > 0 {
+		ids := make([]uint64, 0, len(rows))
+		for _, row := range rows {
+			ids = append(ids, row.ID)
+		}
+		var details []models.SuratJalanDetail
+		if err := h.DB.Table("surat_jalan_details AS sjd").
+			Select("sjd.sj_id, COALESCE(NULLIF(sjd.shipment_id, ''), oh.shipment_id) AS shipment_id").
+			Joins("LEFT JOIN outbound_headers AS oh ON oh.id = TRY_CONVERT(bigint, sjd.outbound_id)").
+			Where("sjd.sj_id IN ?", ids).Order("shipment_id").Scan(&details).Error; err != nil {
+			return sjError(c, 500, "Failed to get delivery note orders", err)
+		}
+		seen := make(map[uint64]map[string]bool, len(rows))
+		for _, detail := range details {
+			index, ok := byID[detail.SJID]
+			if !ok {
+				continue
+			}
+			if seen[detail.SJID] == nil {
+				seen[detail.SJID] = map[string]bool{}
+			}
+			shipmentID := strings.TrimSpace(detail.ShipmentID)
+			if shipmentID != "" && !seen[detail.SJID][shipmentID] {
+				result[index].ShipmentIDs = append(result[index].ShipmentIDs, shipmentID)
+				seen[detail.SJID][shipmentID] = true
+			}
+		}
+	}
+	return c.JSON(fiber.Map{"success": true, "data": result})
 }
 
 // GetAvailablePackages lists package rows from outbound_barcodes not reserved by any active SJ.
@@ -742,7 +781,7 @@ func (h *ShippingController) updateOrderDetailFromSJ(
         `).
 		Where("sjd.order_detail_id = ?", orderDetailID).
 		Where("sjp.is_active = ?", true).
-		Where("sjh.status <> ?", "CANCELLED").
+		Where("sjh.status NOT IN ?", []string{"CANCELLED", "RETURNED_HOLD"}).
 		Scan(&summary).Error
 
 	if err != nil {
@@ -811,6 +850,12 @@ func (h *ShippingController) GetSuratJalanDetail(c *fiber.Ctx) error {
 		Packages     []models.OutboundBarcode `json:"packages"`
 	}
 	rows := make([]row, 0, len(details))
+	var latestReturn models.SuratJalanEvent
+	_ = h.DB.Where("sj_id = ? AND event_type = ?", header.ID, "RETURNED_TO_WAREHOUSE").Order("id DESC").First(&latestReturn).Error
+	var returnedPackageIDs []uint64
+	if latestReturn.PackageIDs != "" {
+		_ = json.Unmarshal([]byte(latestReturn.PackageIDs), &returnedPackageIDs)
+	}
 	for _, d := range details {
 		var allocations []models.SuratJalanPackage
 		if err := h.DB.
@@ -827,6 +872,10 @@ func (h *ShippingController) GetSuratJalanDetail(c *fiber.Ctx) error {
 			if err := h.DB.Preload("Product").Where("id IN ?", ids).Find(&pkgs).Error; err != nil {
 				return sjError(c, 500, "Failed to load package rows", err)
 			}
+		} else if len(returnedPackageIDs) > 0 {
+			if err := h.DB.Preload("Product").Where("id IN ? AND outbound_no = ?", returnedPackageIDs, d.OutboundNo).Find(&pkgs).Error; err != nil {
+				return sjError(c, 500, "Failed to load returned package rows", err)
+			}
 		}
 
 		var orderDetail models.OrderDetail
@@ -839,14 +888,29 @@ func (h *ShippingController) GetSuratJalanDetail(c *fiber.Ctx) error {
 }
 
 func (h *ShippingController) ReleaseSuratJalan(c *fiber.Ctx) error {
+	tx := h.DB.Begin()
+	if tx.Error != nil {
+		return sjError(c, 500, "Could not start transaction", tx.Error)
+	}
 	var hrow models.SuratJalanHeader
-	if err := h.DB.Where("sj_no = ?", c.Params("sj_no")).First(&hrow).Error; err != nil {
+	if err := tx.Where("sj_no = ?", c.Params("sj_no")).First(&hrow).Error; err != nil {
+		tx.Rollback()
 		return sjError(c, 404, "SJ not found", err)
 	}
 	if hrow.Status != "DRAFT" {
-		return sjError(c, 500, "Only DRAFT SJ can be released", nil)
+		tx.Rollback()
+		return sjError(c, 409, "Only DRAFT SJ can be released", nil)
 	}
-	res := h.DB.Model(&models.SuratJalanHeader{}).
+	var order models.OrderHeader
+	if err := tx.Select("id", "order_no", "status").Where("order_no = ?", hrow.OrderNo).First(&order).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 404, "Work Order for this delivery note was not found", err)
+	}
+	if !strings.EqualFold(strings.TrimSpace(order.Status), "loaded") {
+		tx.Rollback()
+		return sjError(c, 409, "The Work Order must be Loaded before its delivery note can be released", nil)
+	}
+	res := tx.Model(&models.SuratJalanHeader{}).
 		Where("id = ? AND status = ?", hrow.ID, "DRAFT").
 		Updates(map[string]interface{}{
 			"status":     "RELEASED",
@@ -854,10 +918,20 @@ func (h *ShippingController) ReleaseSuratJalan(c *fiber.Ctx) error {
 			"updated_by": sjUserID(c),
 		})
 	if res.Error != nil {
+		tx.Rollback()
 		return sjError(c, 500, "Failed to release SJ", res.Error)
 	}
 	if res.RowsAffected == 0 {
+		tx.Rollback()
 		return sjError(c, 500, "SJ status changed; reload and retry", nil)
+	}
+	hrow.Status = "RELEASED"
+	if err := h.recordSJEvent(tx, hrow, "RELEASED", "", nil, sjUserID(c)); err != nil {
+		tx.Rollback()
+		return sjError(c, 500, "Failed to record release audit event", err)
+	}
+	if err := tx.Commit().Error; err != nil {
+		return sjError(c, 500, "Failed to commit release", err)
 	}
 	return c.JSON(fiber.Map{"success": true, "message": "SJ released"})
 }
@@ -869,13 +943,26 @@ func (h *ShippingController) CancelSuratJalan(c *fiber.Ctx) error {
 		tx.Rollback()
 		return sjError(c, 404, "SJ not found", err)
 	}
-	if header.Status == "DELIVERED" {
-		tx.Rollback()
-		return sjError(c, 500, "Delivered SJ requires a reversal workflow", nil)
-	}
 	if header.Status == "CANCELLED" {
 		tx.Rollback()
 		return c.JSON(fiber.Map{"success": true, "message": "SJ already cancelled"})
+	}
+	if header.Status != "DRAFT" {
+		tx.Rollback()
+		return sjError(c, 409, "Only DRAFT SJ can be cancelled. Released shipments must use the failed-delivery and warehouse-return workflow.", nil)
+	}
+	statusResult := tx.Model(&models.SuratJalanHeader{}).Where("id = ? AND status = ?", header.ID, "DRAFT").Updates(map[string]interface{}{"status": "CANCELLED", "updated_at": time.Now(), "updated_by": sjUserID(c)})
+	if statusResult.Error != nil || statusResult.RowsAffected == 0 {
+		tx.Rollback()
+		if statusResult.Error != nil {
+			return sjError(c, 500, "Failed to cancel SJ", statusResult.Error)
+		}
+		return sjError(c, 409, "SJ status changed; reload and retry", nil)
+	}
+	var packageIDs []uint64
+	if err := tx.Table("surat_jalan_packages sjp").Joins("JOIN surat_jalan_details sjd ON sjd.id = sjp.sj_detail_id").Where("sjd.sj_id = ?", header.ID).Pluck("sjp.outbound_barcode_id", &packageIDs).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 500, "Failed to read package reservations", err)
 	}
 	if err := tx.Unscoped().
 		Where("sj_detail_id IN (SELECT id FROM surat_jalan_details WHERE sj_id = ?)", header.ID).
@@ -883,9 +970,9 @@ func (h *ShippingController) CancelSuratJalan(c *fiber.Ctx) error {
 		tx.Rollback()
 		return sjError(c, 500, "Failed to release package reservations", err)
 	}
-	if err := tx.Model(&models.SuratJalanHeader{}).Where("id = ?", header.ID).Updates(map[string]interface{}{"status": "CANCELLED", "updated_at": time.Now(), "updated_by": sjUserID(c)}).Error; err != nil {
+	if err := h.recordSJEvent(tx, header, "CANCELLED", "Draft cancelled before dispatch", packageIDs, sjUserID(c)); err != nil {
 		tx.Rollback()
-		return sjError(c, 500, "Failed to cancel SJ", err)
+		return sjError(c, 500, "Failed to record cancellation", err)
 	}
 	if err := tx.Commit().Error; err != nil {
 		return sjError(c, 500, "Failed to commit cancellation", err)
@@ -895,14 +982,438 @@ func (h *ShippingController) CancelSuratJalan(c *fiber.Ctx) error {
 
 // MarkSuratJalanDelivered marks a released SJ as delivered. Allocations remain active permanently.
 func (h *ShippingController) MarkSuratJalanDelivered(c *fiber.Ctx) error {
-	res := h.DB.Model(&models.SuratJalanHeader{}).
-		Where("sj_no = ? AND status = ?", c.Params("sj_no"), "RELEASED").
-		Updates(map[string]interface{}{"status": "DELIVERED", "updated_at": time.Now(), "updated_by": sjUserID(c)})
+	var payload struct {
+		OccurredAt string `json:"occurred_at"`
+		Recipient  string `json:"recipient"`
+	}
+	if err := c.BodyParser(&payload); err != nil {
+		return sjError(c, 400, "Invalid delivery confirmation payload", err)
+	}
+	recipient := strings.TrimSpace(payload.Recipient)
+	if recipient == "" || len(recipient) > 150 {
+		return sjError(c, 400, "Enter the recipient name (maximum 150 characters)", nil)
+	}
+	deliveredAt, err := parseShippingDateTime(payload.OccurredAt)
+	if err != nil {
+		return sjError(c, 400, "Enter the actual delivery date and time", err)
+	}
+	if deliveredAt.After(time.Now().Add(5 * time.Minute)) {
+		return sjError(c, 400, "Delivery date and time cannot be in the future", nil)
+	}
+	tx := h.DB.Begin()
+	if tx.Error != nil {
+		return sjError(c, 500, "Could not start transaction", tx.Error)
+	}
+	var header models.SuratJalanHeader
+	if err := tx.Where("sj_no = ?", c.Params("sj_no")).First(&header).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 404, "SJ not found", err)
+	}
+	if header.Status != "RELEASED" {
+		tx.Rollback()
+		return sjError(c, 409, "Only RELEASED SJ can be marked delivered", nil)
+	}
+	now := time.Now()
+	res := tx.Model(&models.SuratJalanHeader{}).
+		Where("id = ? AND status = ?", header.ID, "RELEASED").
+		Updates(map[string]interface{}{"status": "DELIVERED", "delivered_at": deliveredAt, "delivered_by": sjUserID(c), "delivery_recipient": recipient, "updated_at": now, "updated_by": sjUserID(c)})
 	if res.Error != nil {
+		tx.Rollback()
 		return sjError(c, 500, "Failed to mark SJ delivered", res.Error)
 	}
 	if res.RowsAffected == 0 {
+		tx.Rollback()
 		return sjError(c, 500, "Only RELEASED SJ can be marked delivered", nil)
 	}
+	header.Status = "DELIVERED"
+	header.DeliveredAt = &deliveredAt
+	header.DeliveryRecipient = recipient
+	if err := h.recordSJEventAt(tx, header, "DELIVERED", "Received by: "+recipient, nil, sjUserID(c), &deliveredAt); err != nil {
+		tx.Rollback()
+		return sjError(c, 500, "Failed to record delivery audit event", err)
+	}
+	if err := tx.Commit().Error; err != nil {
+		return sjError(c, 500, "Failed to commit delivery", err)
+	}
 	return c.JSON(fiber.Map{"success": true, "message": "SJ marked as delivered"})
+}
+
+func (h *ShippingController) recordSJEvent(db *gorm.DB, header models.SuratJalanHeader, eventType, reason string, packageIDs []uint64, actorID int) error {
+	return h.recordSJEventAt(db, header, eventType, reason, packageIDs, actorID, nil)
+}
+
+func (h *ShippingController) recordSJEventAt(db *gorm.DB, header models.SuratJalanHeader, eventType, reason string, packageIDs []uint64, actorID int, occurredAt *time.Time) error {
+	ids, err := json.Marshal(packageIDs)
+	if err != nil {
+		return err
+	}
+	return db.Create(&models.SuratJalanEvent{SJID: header.ID, SJNo: header.SJNo, EventType: eventType, Reason: reason, PackageIDs: string(ids), OccurredAt: occurredAt, ActorID: actorID, CreatedAt: time.Now()}).Error
+}
+
+func parseShippingDateTime(value string) (time.Time, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}, fmt.Errorf("occurred_at is required")
+	}
+	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
+		return parsed, nil
+	}
+	location, err := time.LoadLocation("Asia/Jakarta")
+	if err != nil {
+		location = time.FixedZone("WIB", 7*60*60)
+	}
+	for _, layout := range []string{"2006-01-02T15:04", "2006-01-02T15:04:05"} {
+		if parsed, parseErr := time.ParseInLocation(layout, value, location); parseErr == nil {
+			return parsed, nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("use a local date and time or RFC3339 timestamp")
+}
+
+func (h *ShippingController) MarkSuratJalanFailed(c *fiber.Ctx) error {
+	var payload struct {
+		Code       string `json:"code"`
+		Reason     string `json:"reason"`
+		OccurredAt string `json:"occurred_at"`
+	}
+	if err := c.BodyParser(&payload); err != nil {
+		return sjError(c, 400, "Invalid payload", err)
+	}
+	reason := strings.TrimSpace(payload.Reason)
+	code := strings.ToUpper(strings.TrimSpace(payload.Code))
+	allowedFailureCodes := map[string]bool{"RECIPIENT_UNAVAILABLE": true, "ADDRESS_NOT_FOUND": true, "RECIPIENT_REFUSED": true, "ACCESS_RESTRICTED": true, "DELIVERY_DAMAGED": true, "OTHER": true}
+	if !allowedFailureCodes[code] || len([]rune(reason)) < 3 || len([]rune(reason)) > 1000 {
+		return sjError(c, 400, "Select a failure reason and provide a note between 3 and 1000 characters", nil)
+	}
+	failedAt, err := parseShippingDateTime(payload.OccurredAt)
+	if err != nil {
+		return sjError(c, 400, "Enter the actual delivery failure date and time", err)
+	}
+	if failedAt.After(time.Now().Add(5 * time.Minute)) {
+		return sjError(c, 400, "Delivery failure time cannot be in the future", nil)
+	}
+	tx := h.DB.Begin()
+	if tx.Error != nil {
+		return sjError(c, 500, "Could not start transaction", tx.Error)
+	}
+	var header models.SuratJalanHeader
+	if err := tx.Where("sj_no = ?", c.Params("sj_no")).First(&header).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 404, "SJ not found", err)
+	}
+	if header.Status != "RELEASED" {
+		tx.Rollback()
+		return sjError(c, 409, "Only RELEASED SJ can be marked as failed", nil)
+	}
+	now := time.Now()
+	failedResult := tx.Model(&models.SuratJalanHeader{}).Where("id = ? AND status = ?", header.ID, "RELEASED").Updates(map[string]interface{}{"status": "DELIVERY_FAILED", "failure_code": code, "failure_reason": reason, "failed_at": failedAt, "failed_by": sjUserID(c), "updated_at": now, "updated_by": sjUserID(c)})
+	if failedResult.Error != nil || failedResult.RowsAffected == 0 {
+		tx.Rollback()
+		if failedResult.Error != nil {
+			return sjError(c, 500, "Failed to record delivery failure", failedResult.Error)
+		}
+		return sjError(c, 409, "SJ status changed; reload and retry", nil)
+	}
+	header.Status = "DELIVERY_FAILED"
+	if err := h.recordSJEventAt(tx, header, "DELIVERY_FAILED", code+": "+reason, nil, sjUserID(c), &failedAt); err != nil {
+		tx.Rollback()
+		return sjError(c, 500, "Failed to record audit event", err)
+	}
+	if err := tx.Commit().Error; err != nil {
+		return sjError(c, 500, "Failed to commit delivery failure", err)
+	}
+	return c.JSON(fiber.Map{"success": true, "message": "Delivery failure recorded. Packages remain reserved until warehouse return is confirmed."})
+}
+
+func (h *ShippingController) ConfirmSuratJalanReturn(c *fiber.Ctx) error {
+	var payload struct {
+		Reason   string `json:"reason"`
+		SkipScan bool   `json:"skip_scan"`
+	}
+	if err := c.BodyParser(&payload); err != nil {
+		return sjError(c, 400, "Invalid payload", err)
+	}
+	if len([]rune(strings.TrimSpace(payload.Reason))) < 3 || len([]rune(strings.TrimSpace(payload.Reason))) > 1000 {
+		return sjError(c, 400, "Warehouse return condition/notes must be between 3 and 1000 characters", nil)
+	}
+	tx := h.DB.Begin()
+	if tx.Error != nil {
+		return sjError(c, 500, "Could not start transaction", tx.Error)
+	}
+	var header models.SuratJalanHeader
+	if err := tx.Where("sj_no = ?", c.Params("sj_no")).First(&header).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 404, "SJ not found", err)
+	}
+	if header.Status != "DELIVERY_FAILED" {
+		tx.Rollback()
+		return sjError(c, 409, "Only a failed delivery can be returned to warehouse", nil)
+	}
+	var expected []uint64
+	if err := tx.Table("surat_jalan_packages sjp").Joins("JOIN surat_jalan_details sjd ON sjd.id = sjp.sj_detail_id").Where("sjd.sj_id = ? AND sjp.is_active = ?", header.ID, true).Pluck("sjp.outbound_barcode_id", &expected).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 500, "Failed to load reserved package IDs", err)
+	}
+	if len(expected) == 0 {
+		tx.Rollback()
+		return sjError(c, 409, "This failed delivery has no active package reservations to return", nil)
+	}
+	packageIDs := append([]uint64(nil), expected...)
+	returnReason := strings.TrimSpace(payload.Reason)
+	if payload.SkipScan {
+		returnReason = "PACKAGE SCAN BYPASSED BY WAREHOUSE OPERATOR: " + returnReason
+	} else {
+		var scanEvents []models.SuratJalanEvent
+		if err := tx.Where("sj_id = ? AND event_type = ?", header.ID, "RETURN_PACKAGE_SCANNED").Find(&scanEvents).Error; err != nil {
+			tx.Rollback()
+			return sjError(c, 500, "Failed to load warehouse scan records", err)
+		}
+		seen := map[uint64]bool{}
+		for _, scanEvent := range scanEvents {
+			var ids []uint64
+			if err := json.Unmarshal([]byte(scanEvent.PackageIDs), &ids); err != nil {
+				tx.Rollback()
+				return sjError(c, 500, "Invalid warehouse scan audit record", err)
+			}
+			for _, id := range ids {
+				seen[id] = true
+			}
+		}
+		if len(expected) != len(seen) {
+			tx.Rollback()
+			return sjError(c, 409, "Scanned package count does not match this SJ. Reconcile every package or explicitly bypass scanning.", nil)
+		}
+		for _, id := range expected {
+			if !seen[id] {
+				tx.Rollback()
+				return sjError(c, 409, "A reserved package is missing from the return scan", nil)
+			}
+		}
+		packageIDs = make([]uint64, 0, len(seen))
+		for id := range seen {
+			packageIDs = append(packageIDs, id)
+		}
+	}
+	if err := h.recordSJEvent(tx, header, "RETURNED_TO_WAREHOUSE", returnReason, packageIDs, sjUserID(c)); err != nil {
+		tx.Rollback()
+		return sjError(c, 500, "Failed to record return audit event", err)
+	}
+	now := time.Now()
+	returnResult := tx.Model(&models.SuratJalanHeader{}).Where("id = ? AND status = ?", header.ID, "DELIVERY_FAILED").Updates(map[string]interface{}{"status": "RETURNED_HOLD", "returned_at": now, "returned_by": sjUserID(c), "updated_at": now, "updated_by": sjUserID(c)})
+	if returnResult.Error != nil || returnResult.RowsAffected == 0 {
+		tx.Rollback()
+		if returnResult.Error != nil {
+			return sjError(c, 500, "Failed to confirm warehouse return", returnResult.Error)
+		}
+		return sjError(c, 409, "SJ status changed; reload and retry", nil)
+	}
+	var details []models.SuratJalanDetail
+	if err := tx.Where("sj_id = ?", header.ID).Find(&details).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 500, "Failed to refresh SPK shipment totals", err)
+	}
+	for _, detail := range details {
+		id, parseErr := strconv.ParseUint(detail.OrderDetailID, 10, 64)
+		if parseErr != nil {
+			tx.Rollback()
+			return sjError(c, 500, "Invalid SPK detail reference", parseErr)
+		}
+		if err := h.updateOrderDetailFromSJ(tx, uint(id), sjUserID(c)); err != nil {
+			tx.Rollback()
+			return sjError(c, 500, "Failed to refresh SPK shipment totals", err)
+		}
+	}
+	if err := tx.Commit().Error; err != nil {
+		return sjError(c, 500, "Failed to commit warehouse return", err)
+	}
+	return c.JSON(fiber.Map{"success": true, "message": "Warehouse return recorded. Packages remain reserved until inspection approves redelivery."})
+}
+
+func (h *ShippingController) ApproveSuratJalanReturnForRedelivery(c *fiber.Ctx) error {
+	var payload struct {
+		Notes string `json:"notes"`
+	}
+	if err := c.BodyParser(&payload); err != nil {
+		return sjError(c, 400, "Invalid payload", err)
+	}
+	notes := strings.TrimSpace(payload.Notes)
+	if len([]rune(notes)) < 3 || len([]rune(notes)) > 1000 {
+		return sjError(c, 400, "Inspection notes must be between 3 and 1000 characters", nil)
+	}
+	tx := h.DB.Begin()
+	if tx.Error != nil {
+		return sjError(c, 500, "Could not start transaction", tx.Error)
+	}
+	var header models.SuratJalanHeader
+	if err := tx.Where("sj_no = ?", c.Params("sj_no")).First(&header).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 404, "SJ not found", err)
+	}
+	if header.Status != "RETURNED_HOLD" {
+		tx.Rollback()
+		return sjError(c, 409, "Only a warehouse return awaiting inspection can be approved", nil)
+	}
+	var returnedEvent models.SuratJalanEvent
+	if err := tx.Where("sj_id = ? AND event_type = ?", header.ID, "RETURNED_TO_WAREHOUSE").First(&returnedEvent).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 409, "Warehouse return scan record is missing", err)
+	}
+	if err := h.recordSJEvent(tx, header, "RETURN_APPROVED_FOR_REDELIVERY", notes, nil, sjUserID(c)); err != nil {
+		tx.Rollback()
+		return sjError(c, 500, "Failed to record inspection decision", err)
+	}
+	if err := tx.Unscoped().Where("sj_detail_id IN (SELECT id FROM surat_jalan_details WHERE sj_id = ?)", header.ID).Delete(&models.SuratJalanPackage{}).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 500, "Failed to release returned package reservations", err)
+	}
+	result := tx.Model(&models.SuratJalanHeader{}).Where("id = ? AND status = ?", header.ID, "RETURNED_HOLD").Updates(map[string]interface{}{"status": "RETURNED", "updated_at": time.Now(), "updated_by": sjUserID(c)})
+	if result.Error != nil || result.RowsAffected == 0 {
+		tx.Rollback()
+		if result.Error != nil {
+			return sjError(c, 500, "Failed to approve return", result.Error)
+		}
+		return sjError(c, 409, "SJ status changed; reload and retry", nil)
+	}
+	var details []models.SuratJalanDetail
+	if err := tx.Where("sj_id = ?", header.ID).Find(&details).Error; err != nil {
+		tx.Rollback()
+		return sjError(c, 500, "Failed to refresh SPK shipment totals", err)
+	}
+	for _, detail := range details {
+		id, parseErr := strconv.ParseUint(detail.OrderDetailID, 10, 64)
+		if parseErr != nil {
+			tx.Rollback()
+			return sjError(c, 500, "Invalid SPK detail reference", parseErr)
+		}
+		if err := h.updateOrderDetailFromSJ(tx, uint(id), sjUserID(c)); err != nil {
+			tx.Rollback()
+			return sjError(c, 500, "Failed to refresh SPK shipment totals", err)
+		}
+	}
+	if err := tx.Commit().Error; err != nil {
+		return sjError(c, 500, "Failed to commit return inspection", err)
+	}
+	return c.JSON(fiber.Map{"success": true, "message": "Return inspected and approved for redelivery. A new SPK can now be created."})
+}
+
+func (h *ShippingController) ScanSuratJalanReturnPackage(c *fiber.Ctx) error {
+	var payload struct {
+		Barcode string `json:"barcode"`
+	}
+	if err := c.BodyParser(&payload); err != nil {
+		return sjError(c, 400, "Invalid payload", err)
+	}
+	barcode := strings.ToLower(strings.TrimSpace(payload.Barcode))
+	if barcode == "" {
+		return sjError(c, 400, "Scan a package or carton barcode", nil)
+	}
+	tx := h.DB.Begin()
+	if tx.Error != nil {
+		return sjError(c, 500, "Could not start transaction", tx.Error)
+	}
+	defer tx.Rollback()
+	var header models.SuratJalanHeader
+	if err := tx.Where("sj_no = ?", c.Params("sj_no")).First(&header).Error; err != nil {
+		return sjError(c, 404, "SJ not found", err)
+	}
+	if header.Status != "DELIVERY_FAILED" {
+		return sjError(c, 409, "Package return scans are accepted only for failed deliveries", nil)
+	}
+	var reservedIDs []uint64
+	if err := tx.Table("surat_jalan_packages sjp").Joins("JOIN surat_jalan_details sjd ON sjd.id = sjp.sj_detail_id").Where("sjd.sj_id = ? AND sjp.is_active = ?", header.ID, true).Pluck("sjp.outbound_barcode_id", &reservedIDs).Error; err != nil {
+		return sjError(c, 500, "Failed to load reserved package IDs", err)
+	}
+	if len(reservedIDs) == 0 {
+		return sjError(c, 409, "This delivery note has no reserved packages", nil)
+	}
+	var packageRows []models.OutboundBarcode
+	if err := tx.Where("id IN ?", reservedIDs).Find(&packageRows).Error; err != nil {
+		return sjError(c, 500, "Failed to load package records", err)
+	}
+	groups := map[string][]uint64{}
+	for _, pkg := range packageRows {
+		carton := strings.TrimSpace(pkg.PackCtnNo)
+		if carton == "" {
+			carton = strings.TrimSpace(pkg.CartonCode)
+		}
+		if carton == "" {
+			carton = fmt.Sprint(pkg.ID)
+		}
+		key := pkg.OutboundNo + "::" + carton
+		groups[key] = append(groups[key], uint64(pkg.ID))
+	}
+	var matched [][]uint64
+	for key, ids := range groups {
+		parts := strings.SplitN(key, "::", 2)
+		compound := []string{parts[0] + ":" + parts[1], parts[0] + "/" + parts[1], parts[0] + "#" + parts[1]}
+		match := false
+		for _, candidate := range compound {
+			if strings.ToLower(candidate) == barcode {
+				match = true
+			}
+		}
+		for _, pkg := range packageRows {
+			carton := strings.TrimSpace(pkg.PackCtnNo)
+			if carton == "" {
+				carton = strings.TrimSpace(pkg.CartonCode)
+			}
+			if carton == "" {
+				carton = fmt.Sprint(pkg.ID)
+			}
+			if pkg.OutboundNo+"::"+carton == key && (strings.ToLower(strings.TrimSpace(pkg.BarcodeDataScan)) == barcode || strings.ToLower(strings.TrimSpace(pkg.DataScan)) == barcode) {
+				match = true
+			}
+		}
+		if match {
+			matched = append(matched, ids)
+		}
+	}
+	if len(matched) == 0 {
+		// A carton sequence by itself is accepted only when it identifies exactly one carton on this SJ.
+		for key, ids := range groups {
+			parts := strings.SplitN(key, "::", 2)
+			if strings.ToLower(parts[1]) == barcode {
+				matched = append(matched, ids)
+			}
+		}
+	}
+	if len(matched) == 0 {
+		return sjError(c, 400, "Barcode does not match a package/carton reserved by this delivery note", nil)
+	}
+	if len(matched) > 1 {
+		return sjError(c, 409, "Barcode identifies multiple cartons; scan OUTBOUND-NO:CTN-NO", nil)
+	}
+	var previous []models.SuratJalanEvent
+	if err := tx.Where("sj_id = ? AND event_type = ?", header.ID, "RETURN_PACKAGE_SCANNED").Find(&previous).Error; err != nil {
+		return sjError(c, 500, "Failed to check prior scans", err)
+	}
+	scanned := map[uint64]bool{}
+	for _, event := range previous {
+		var ids []uint64
+		if json.Unmarshal([]byte(event.PackageIDs), &ids) == nil {
+			for _, id := range ids {
+				scanned[id] = true
+			}
+		}
+	}
+	for _, id := range matched[0] {
+		if scanned[id] {
+			return sjError(c, 409, "This carton has already been scanned", nil)
+		}
+	}
+	if err := h.recordSJEvent(tx, header, "RETURN_PACKAGE_SCANNED", "Warehouse return scan: "+strings.TrimSpace(payload.Barcode), matched[0], sjUserID(c)); err != nil {
+		return sjError(c, 500, "Failed to record package scan", err)
+	}
+	if err := tx.Commit().Error; err != nil {
+		return sjError(c, 500, "Failed to commit package scan", err)
+	}
+	return c.JSON(fiber.Map{"success": true, "message": "Carton scan recorded", "data": fiber.Map{"package_ids": matched[0]}})
+}
+
+func (h *ShippingController) GetSuratJalanEvents(c *fiber.Ctx) error {
+	var events []models.SuratJalanEvent
+	if err := h.DB.Where("sj_no = ?", c.Params("sj_no")).Order("id ASC").Find(&events).Error; err != nil {
+		return sjError(c, 500, "Failed to load SJ audit history", err)
+	}
+	return c.JSON(fiber.Map{"success": true, "data": events})
 }

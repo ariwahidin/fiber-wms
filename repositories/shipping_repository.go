@@ -52,7 +52,6 @@ func (r *ShippingRepository) GetAllOutboundList() ([]OutboundList, error) {
 			ROUND(od.total_cbm, 4) as total_cbm,
 			od.total_item,
 			ps.qty_plan as total_qty,
-			odt.outbound_id as odt_id,
 			inpo.use_vas, 
 			a.order_type
             from outbound_headers a
@@ -123,7 +122,6 @@ func (r *ShippingRepository) GetAllOutboundListAvailableForWorkOrder() ([]Outbou
 			ROUND(od.total_cbm, 4) as total_cbm,
 			od.total_item,
 			ps.qty_plan as total_qty,
-			odt.outbound_id as odt_id,
 			inpo.use_vas, 
 			a.order_type
             from outbound_headers a
@@ -132,11 +130,28 @@ func (r *ShippingRepository) GetAllOutboundListAvailableForWorkOrder() ([]Outbou
             LEFT JOIN kd ON a.id = kd.outbound_id
             LEFT JOIN customers cs ON a.customer_code = cs.customer_code
 			LEFT JOIN customers cd ON a.deliv_to = cd.customer_code
-			LEFT JOIN order_details odt ON a.id = odt.outbound_id
 			LEFT JOIN inventory_policies inpo ON a.owner_code = inpo.owner_code
 			WHERE a.status = 'complete'
 			AND COALESCE(kd.qty_pack, 0) > kd.qty_sj
-			-- AND odt.outbound_id IS NULL
+			AND (
+				NOT EXISTS (
+					SELECT 1 FROM order_details prior
+					WHERE prior.outbound_id = a.id AND prior.deleted_at IS NULL
+				)
+				OR EXISTS (
+					SELECT 1
+					FROM surat_jalan_details returned_detail
+					INNER JOIN surat_jalan_headers returned_sj ON returned_sj.id = returned_detail.sj_id
+					WHERE returned_detail.outbound_id = a.id
+					  AND returned_sj.status = 'RETURNED'
+					  AND NOT EXISTS (
+						  SELECT 1 FROM order_details retry
+						  WHERE retry.outbound_id = a.id
+						    AND retry.retry_of_order_no = returned_sj.order_no
+						    AND retry.deleted_at IS NULL
+					  )
+				)
+			)
 			order by a.id desc;`
 
 	if err := r.db.Raw(sql).Scan(&outboundList).Error; err != nil {

@@ -280,8 +280,34 @@ func (c *ShippingController) CreateOrder(ctx *fiber.Ctx) error {
 	// =========================================
 
 	var createdOrderDetails []models.OrderDetail
+	seenOutboundIDs := make(map[int64]bool, len(payload.Items))
 
 	for _, item := range payload.Items {
+		outboundID := int64(item.OutboundID)
+		if outboundID <= 0 || seenOutboundIDs[outboundID] {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Each outbound can appear only once in a shipping order"})
+		}
+		seenOutboundIDs[outboundID] = true
+		var outbound models.OutboundHeader
+		if err := tx.Where("id = ? AND outbound_no = ?", outboundID, item.OutboundNo).First(&outbound).Error; err != nil {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"success": false, "message": "Selected picking order was not found"})
+		}
+		if !strings.EqualFold(strings.TrimSpace(outbound.Status), "complete") {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{"success": false, "message": "Only completed picking orders can be added to a shipping order"})
+		}
+		reservedPackageIDs := tx.Table("surat_jalan_packages").Select("outbound_barcode_id").Where("is_active = ?", true)
+		var availablePackageCount int64
+		if err := tx.Model(&models.OutboundBarcode{}).Where("outbound_id = ? AND id NOT IN (?)", outboundID, reservedPackageIDs).Count(&availablePackageCount).Error; err != nil {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to validate available packages", "error": err.Error()})
+		}
+		if availablePackageCount == 0 {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{"success": false, "message": "No unreserved packages remain for this picking order. The failed delivery must be confirmed as returned and approved for redelivery before retrying."})
+		}
 
 		var orderItem models.OrderDetail
 
@@ -290,6 +316,43 @@ func (c *ShippingController) CreateOrder(ctx *fiber.Ctx) error {
 		orderItem.OutboundID = item.OutboundID
 		orderItem.OutboundNo = item.OutboundNo
 		orderItem.ShipmentID = item.ShipmentID
+		// Preserve the failed-dispatch lineage when returned goods are scheduled again.
+		var previousOrderNo string
+		if err := tx.Table("surat_jalan_headers sjh").
+			Select("sjh.order_no").
+			Joins("JOIN surat_jalan_details sjd ON sjd.sj_id = sjh.id").
+			Where("sjd.outbound_id = ? AND sjh.status = ?", fmt.Sprint(item.OutboundID), "RETURNED").
+			Order("sjh.returned_at DESC, sjh.id DESC").Limit(1).Scan(&previousOrderNo).Error; err != nil {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to resolve retry history", "error": err.Error()})
+		}
+		// Serialize retries for the same DO so two users cannot create competing retry SPKs.
+		var lockedOutboundID int64
+		if err := tx.Raw("SELECT id FROM outbound_headers WITH (UPDLOCK, HOLDLOCK) WHERE id = ?", outboundID).Scan(&lockedOutboundID).Error; err != nil {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to lock outbound for shipping assignment", "error": err.Error()})
+		}
+		var priorOrderDetailCount int64
+		if err := tx.Model(&models.OrderDetail{}).Where("outbound_id = ?", item.OutboundID).Count(&priorOrderDetailCount).Error; err != nil {
+			tx.Rollback()
+			return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to validate prior shipping assignments", "error": err.Error()})
+		}
+		if priorOrderDetailCount > 0 {
+			if previousOrderNo == "" {
+				tx.Rollback()
+				return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{"success": false, "message": "This DO is already assigned to a shipping order. It can be reassigned only after failed delivery is returned to the warehouse."})
+			}
+			var retryCount int64
+			if err := tx.Model(&models.OrderDetail{}).Where("outbound_id = ? AND retry_of_order_no = ?", item.OutboundID, previousOrderNo).Count(&retryCount).Error; err != nil {
+				tx.Rollback()
+				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": "Failed to validate retry assignment", "error": err.Error()})
+			}
+			if retryCount > 0 {
+				tx.Rollback()
+				return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{"success": false, "message": "A retry SPK has already been created for the latest returned delivery"})
+			}
+		}
+		orderItem.RetryOfOrderNo = previousOrderNo
 		orderItem.DelivTo = item.DelivTo
 		orderItem.DelivToName = item.DelivToName
 		orderItem.DelivAddress = item.DelivAddress

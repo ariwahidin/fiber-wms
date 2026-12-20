@@ -501,6 +501,24 @@ func (c *OutboundController) GetOutboundListFilter(ctx *fiber.Ctx) error {
 	})
 }
 
+func (c *OutboundController) GetOutboundStatusSummary(ctx *fiber.Ctx) error {
+	parseList := func(raw string) []string {
+		var values []string
+		for _, value := range strings.Split(raw, ",") {
+			if value = strings.TrimSpace(value); value != "" {
+				values = append(values, value)
+			}
+		}
+		return values
+	}
+	repo := repositories.NewOutboundRepository(c.DB)
+	data, err := repo.GetOutboundStatusSummary(ctx.Query("start_date"), ctx.Query("end_date"), parseList(ctx.Query("order_types")), parseList(ctx.Query("owners")))
+	if err != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"success": false, "message": err.Error()})
+	}
+	return ctx.JSON(fiber.Map{"success": true, "message": "Outbound status summary found", "data": data})
+}
+
 func (c *OutboundController) GetOutboundListComplete(ctx *fiber.Ctx) error {
 
 	outboundRepo := repositories.NewOutboundRepository(c.DB)
@@ -1978,17 +1996,19 @@ func (c *OutboundController) PickingComplete(ctx *fiber.Ctx) error {
 
 		// Record source inventory movement
 		sourceMovement := models.InventoryMovement{
-			InventoryID:        uint(pickingSheet.InventoryID),
-			MovementID:         movementID,
-			RefType:            "OUTBOUND COMPLETE",
-			RefID:              uint(inputBody.OutboundID),
-			ItemID:             pickingSheet.ItemID,
-			ItemCode:           pickingSheet.ItemCode,
-			QtyOnhandChange:    -pickingSheet.Quantity,
-			QtyAvailableChange: -pickingSheet.Quantity,
-			QtyAllocatedChange: 0,
+			InventoryID:     uint(pickingSheet.InventoryID),
+			MovementID:      movementID,
+			RefType:         "OUTBOUND COMPLETE",
+			RefID:           uint(inputBody.OutboundID),
+			ItemID:          pickingSheet.ItemID,
+			ItemCode:        pickingSheet.ItemCode,
+			QtyOnhandChange: -pickingSheet.Quantity,
+			// Picking already reduced available stock; completion consumes the
+			// reservation and moves the quantity into shipped stock.
+			QtyAvailableChange: 0,
+			QtyAllocatedChange: -pickingSheet.Quantity,
 			QtySuspendChange:   0,
-			QtyShippedChange:   0,
+			QtyShippedChange:   pickingSheet.Quantity,
 			FromWhsCode:        pickingSheet.WhsCode,
 			// ToWhsCode:          input.ToWhsCode,
 			FromLocation: pickingSheet.Location,
@@ -2830,6 +2850,16 @@ func (c *OutboundController) HandleCancel(ctx *fiber.Ctx) error {
 			"message": "Cancel only allowed for completed outbound",
 		})
 	}
+	var linkedShippingDocuments int64
+	if err := c.DB.Table("surat_jalan_details sjd").
+		Joins("JOIN surat_jalan_headers sjh ON sjh.id = sjd.sj_id").
+		Where("sjd.outbound_id = ? AND sjh.status <> ?", outboundHeader.ID, "CANCELLED").
+		Count(&linkedShippingDocuments).Error; err != nil {
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to validate shipping history: " + err.Error()})
+	}
+	if linkedShippingDocuments > 0 {
+		return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "This outbound has a Surat Jalan history. Resolve or cancel its shipping documents before cancelling the outbound."})
+	}
 
 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"success": true, "message": "Outbound eligible for cancel", "data": outboundHeader})
 }
@@ -2883,6 +2913,18 @@ func (c *OutboundController) ProccesHandleCancel(ctx *fiber.Ctx) error {
 	if outboundHeader.Status != "complete" {
 		tx.Rollback()
 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Outbound " + outboundHeader.OutboundNo + " is not complete"})
+	}
+	var linkedShippingDocuments int64
+	if err := tx.Table("surat_jalan_details sjd").
+		Joins("JOIN surat_jalan_headers sjh ON sjh.id = sjd.sj_id").
+		Where("sjd.outbound_id = ? AND sjh.status <> ?", payload.OutboundID, "CANCELLED").
+		Count(&linkedShippingDocuments).Error; err != nil {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": "Failed to validate shipping history: " + err.Error()})
+	}
+	if linkedShippingDocuments > 0 {
+		tx.Rollback()
+		return ctx.Status(fiber.StatusConflict).JSON(fiber.Map{"error": "This outbound has a Surat Jalan history. Resolve or cancel its shipping documents before cancelling the outbound."})
 	}
 
 	var pickingSheets []models.OutboundPicking
@@ -2985,7 +3027,7 @@ func (c *OutboundController) ProccesHandleCancel(ctx *fiber.Ctx) error {
 			ItemID:             pickingSheet.ItemID,
 			ItemCode:           pickingSheet.ItemCode,
 			QtyOnhandChange:    pickingSheet.Quantity,
-			QtyAvailableChange: 0,
+			QtyAvailableChange: pickingSheet.Quantity,
 			QtyAllocatedChange: 0,
 			QtySuspendChange:   0,
 			QtyShippedChange:   -pickingSheet.Quantity,

@@ -133,6 +133,7 @@ func MigrateWMS(db *gorm.DB) error {
 		&models.SuratJalanHeader{},
 		&models.SuratJalanDetail{},
 		&models.SuratJalanPackage{},
+		&models.SuratJalanEvent{},
 	); err != nil {
 		return err
 	}

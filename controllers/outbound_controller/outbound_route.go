@@ -25,6 +25,7 @@ func SetupOutboundRoutes(app *fiber.App) {
 	api.Post("/", outboundController.CreateOutbound)
 	api.Get("/", outboundController.GetOutboundList)
 	api.Get("/filter", outboundController.GetOutboundListFilter)
+	api.Get("/status-summary", outboundController.GetOutboundStatusSummary)
 	api.Get("/scan-details/:outbound_no", outboundController.GetOutboundBarcodeByOutboundNo)
 	api.Get("/vas", outboundController.GetOutboundVasSummary)
 	api.Get("/:outbound_no/vas-items", outboundController.GetOutboundVasByID)

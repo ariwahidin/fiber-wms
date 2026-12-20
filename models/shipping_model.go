@@ -95,7 +95,8 @@ type OrderDetail struct {
 	OrderNo string `json:"order_no"`
 
 	// ShipmentID string            `json:"shipment_id" gorm:"type:nvarchar(100);uniqueIndex:ux_order_details_outbound_shipment"`
-	ShipmentID string `json:"shipment_id" gorm:"type:nvarchar(100);index:idx_order_details_shipment_outbound,priority:1"`
+	ShipmentID     string `json:"shipment_id" gorm:"type:nvarchar(100);index:idx_order_details_shipment_outbound,priority:1"`
+	RetryOfOrderNo string `json:"retry_of_order_no" gorm:"type:nvarchar(50)"`
 	// OutboundID types.SnowflakeID `json:"outbound_id" gorm:"uniqueIndex:ux_order_details_outbound_shipment"`
 	OutboundID types.SnowflakeID `json:"outbound_id" gorm:"index:idx_order_details_shipment_outbound,priority:2"`
 

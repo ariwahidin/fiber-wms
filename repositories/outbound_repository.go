@@ -1343,6 +1343,82 @@ type OutboundFilterParams struct {
 	Owners     []string // filter by owner: owner1, owner2
 }
 
+// GetOutboundStatusSummary returns one current lifecycle phase per unique outbound.
+// Delivery completion is based on all packed barcode rows being assigned to delivered SJs.
+func (r *OutboundRepository) GetOutboundStatusSummary(startDate, endDate string, orderTypes, owners []string) (map[string]int, error) {
+	if startDate == "" {
+		startDate = "1900-01-01"
+	}
+	if endDate == "" {
+		endDate = "9999-12-31"
+	}
+	where := []string{"a.deleted_at IS NULL", "a.outbound_date >= ?", "a.outbound_date < DATEADD(day, 1, CAST(? AS date))"}
+	args := []interface{}{startDate, endDate}
+	if len(orderTypes) > 0 {
+		where = append(where, "a.order_type IN (?)")
+		args = append(args, orderTypes)
+	}
+	if len(owners) > 0 {
+		where = append(where, "a.owner_code IN (?)")
+		args = append(args, owners)
+	}
+	phase := `CASE
+		WHEN LOWER(a.status) IN ('cancel', 'cancelled') THEN 'cancelled'
+		WHEN LOWER(a.status) = 'open' THEN 'open'
+		WHEN LOWER(a.status) = 'picking' THEN 'picking'
+		WHEN LOWER(a.status) = 'packing' THEN 'packing'
+		WHEN LOWER(a.status) = 'packed' THEN 'packed'
+		WHEN LOWER(a.status) = 'complete' AND COALESCE(ps.total_packages, 0) > 0 AND ps.delivered_packages >= ps.total_packages THEN 'delivered'
+		WHEN LOWER(a.status) = 'complete' AND COALESCE(sh.return_hold, 0) = 1 THEN 'return_hold'
+		WHEN LOWER(a.status) = 'complete' AND COALESCE(sh.delivery_failed, 0) = 1 THEN 'delivery_failed'
+		WHEN LOWER(a.status) = 'complete' AND COALESCE(sh.in_transit, 0) = 1 THEN 'in_transit'
+		WHEN LOWER(a.status) = 'complete' AND COALESCE(ps.delivered_packages, 0) > 0 AND ps.delivered_packages < COALESCE(ps.total_packages, 0) THEN 'partial'
+		WHEN LOWER(a.status) = 'complete' AND COALESCE(sh.ready_to_retry, 0) = 1 THEN 'ready_to_retry'
+		ELSE 'complete'
+	END`
+	query := `
+		WITH outbound_scope AS (
+			SELECT a.id, a.status FROM outbound_headers a WHERE ` + strings.Join(where, " AND ") + `
+		), package_summary AS (
+			SELECT ob.outbound_id,
+				COUNT(DISTINCT ob.id) AS total_packages,
+				COUNT(DISTINCT CASE WHEN sjh.status = 'DELIVERED' THEN sjp.outbound_barcode_id END) AS delivered_packages
+			FROM outbound_barcodes ob
+			LEFT JOIN surat_jalan_packages sjp ON sjp.outbound_barcode_id = ob.id
+			LEFT JOIN surat_jalan_details sjd ON sjd.id = sjp.sj_detail_id
+			LEFT JOIN surat_jalan_headers sjh ON sjh.id = sjd.sj_id
+			WHERE ob.outbound_id IN (SELECT id FROM outbound_scope)
+			GROUP BY ob.outbound_id
+		), shipping_summary AS (
+			SELECT TRY_CONVERT(bigint, sjd.outbound_id) AS outbound_id,
+				MAX(CASE WHEN sjh.status = 'DELIVERY_FAILED' THEN 1 ELSE 0 END) AS delivery_failed,
+				MAX(CASE WHEN sjh.status = 'RETURNED_HOLD' THEN 1 ELSE 0 END) AS return_hold,
+				MAX(CASE WHEN sjh.status = 'RELEASED' THEN 1 ELSE 0 END) AS in_transit,
+				MAX(CASE WHEN sjh.status = 'RETURNED' THEN 1 ELSE 0 END) AS ready_to_retry
+			FROM surat_jalan_details sjd
+			INNER JOIN surat_jalan_headers sjh ON sjh.id = sjd.sj_id
+			WHERE TRY_CONVERT(bigint, sjd.outbound_id) IN (SELECT id FROM outbound_scope)
+			GROUP BY TRY_CONVERT(bigint, sjd.outbound_id)
+		)
+		SELECT ` + phase + ` AS status, COUNT(*) AS total
+		FROM outbound_scope a
+		LEFT JOIN package_summary ps ON ps.outbound_id = a.id
+		LEFT JOIN shipping_summary sh ON sh.outbound_id = a.id
+		GROUP BY ` + phase
+	var rows []struct {
+		Status string `gorm:"column:status"`
+		Total  int    `gorm:"column:total"`
+	}
+	if err := r.db.Raw(query, args...).Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	result := map[string]int{"open": 0, "picking": 0, "packing": 0, "packed": 0, "complete": 0, "in_transit": 0, "delivery_failed": 0, "return_hold": 0, "ready_to_retry": 0, "partial": 0, "delivered": 0, "cancelled": 0}
+	for _, row := range rows {
+		result[row.Status] = row.Total
+	}
+	return result, nil
+}
+
 func (r *OutboundRepository) GetOutboundListWithFilter(params OutboundFilterParams) ([]OutboundList, error) {
 	var outboundList []OutboundList
 	var args []interface{}
