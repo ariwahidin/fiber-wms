@@ -251,13 +251,13 @@ func (r *OutboundRepository) GetAllOutboundList(dateFrom, dateTo, status string)
 	// Build dynamic WHERE clause
 	var params []interface{}
 
-	// Date From Filter (default: 7 days ago)
+	// Date From Filter (default: previous month)
 	if dateFrom != "" {
 		sql += " AND a.outbound_date >= ?"
 		params = append(params, dateFrom)
 	} else {
-		// Default to last 7 days
-		defaultDateFrom := time.Now().AddDate(0, 0, -7).Format("2006-01-02")
+		// Default to previous month
+		defaultDateFrom := time.Now().AddDate(0, -1, 0).Format("2006-01-02")
 		sql += " AND a.outbound_date >= ?"
 		params = append(params, defaultDateFrom)
 	}

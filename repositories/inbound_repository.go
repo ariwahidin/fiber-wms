@@ -214,7 +214,7 @@ func (r *InboundRepository) UpdateInboundDetail(data *models.InboundDetail, hand
 	return int64(inboundDetailID), nil
 }
 
-func (r *InboundRepository) GetAllInbound() ([]ListInbound, error) {
+func (r *InboundRepository) GetAllInbound(dateFrom, dateTo, status string) ([]ListInbound, error) {
 	var listInbound []ListInbound
 	sql := `WITH detail AS (
 				SELECT inbound_id, COUNT(item_code) as total_line,SUM(quantity) total_qty 
@@ -238,10 +238,24 @@ func (r *InboundRepository) GetAllInbound() ([]ListInbound, error) {
 			LEFT JOIN suppliers c ON a.supplier = c.supplier_code
 			LEFT JOIN transporters d ON a.transporter = d.transporter_code
 			LEFT JOIN inbound_barcode ib ON a.id = ib.inbound_id
-			WHERE a.inbound_date > '2026-01-01'
-			ORDER BY a.created_at DESC`
+			WHERE 1=1`
 
-	if err := r.db.Raw(sql).Scan(&listInbound).Error; err != nil {
+	params := []interface{}{}
+	if dateFrom == "" {
+		dateFrom = time.Now().AddDate(0, -1, 0).Format("2006-01-02")
+	}
+	if dateTo == "" {
+		dateTo = time.Now().Format("2006-01-02")
+	}
+	sql += " AND a.inbound_date >= ? AND a.inbound_date <= ?"
+	params = append(params, dateFrom, dateTo)
+	if status != "" && status != "all" {
+		sql += " AND LOWER(a.status) = LOWER(?)"
+		params = append(params, status)
+	}
+	sql += " ORDER BY a.created_at DESC"
+
+	if err := r.db.Raw(sql, params...).Scan(&listInbound).Error; err != nil {
 		return nil, err
 	}
 

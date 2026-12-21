@@ -683,7 +683,7 @@ func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 func (c *InboundController) GetAllListInbound(ctx *fiber.Ctx) error {
 
 	inboundRepo := repositories.NewInboundRepository(c.DB)
-	result, err := inboundRepo.GetAllInbound()
+	result, err := inboundRepo.GetAllInbound(ctx.Query("date_from"), ctx.Query("date_to"), ctx.Query("status"))
 
 	if len(result) == 0 {
 		result = []repositories.ListInbound{}
