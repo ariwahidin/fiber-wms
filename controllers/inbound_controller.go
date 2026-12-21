@@ -334,16 +334,35 @@ func (c *InboundController) CreateInbound(ctx *fiber.Ctx) error {
 }
 
 func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
-	inbound_no := ctx.Params("inbound_no")
+	inboundNo := ctx.Params("inbound_no")
 
 	var payload Inbound
 
 	if err := ctx.BodyParser(&payload); err != nil {
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": err.Error()})
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"success": false,
+			"error":   err.Error(),
+		})
 	}
 
-	// Check duplicate item code
-	itemCodes := make(map[string]bool) // gunakan map untuk cek duplikat
+	// =========================================================
+	// VALIDATE USER
+	// =========================================================
+	userIDValue, ok := ctx.Locals("userID").(float64)
+	if !ok {
+		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+			"success": false,
+			"message": "Unauthorized",
+		})
+	}
+
+	userID := int(userIDValue)
+
+	// =========================================================
+	// VALIDATE DUPLICATE ITEM CODE
+	// =========================================================
+	itemCodes := make(map[string]bool)
+
 	for _, item := range payload.Items {
 		if item.ItemCode == "" {
 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
@@ -364,150 +383,301 @@ func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 		itemCodes[item.ItemCode] = true
 	}
 
-	payloadItem := payload.Items
+	// =========================================================
+	// GET INBOUND HEADER
+	// =========================================================
+	var inboundHeader models.InboundHeader
 
-	userID := int(ctx.Locals("userID").(float64))
-	var InboundHeader models.InboundHeader
-	if err := c.DB.Debug().First(&InboundHeader, "inbound_no = ?", inbound_no).Error; err != nil {
+	if err := c.DB.First(
+		&inboundHeader,
+		"inbound_no = ?",
+		inboundNo,
+	).Error; err != nil {
+
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Inbound not found"})
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{
+				"success": false,
+				"error":   "Inbound not found",
+			})
 		}
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"success": false,
+			"error":   err.Error(),
+		})
 	}
 
+	// =========================================================
+	// VALIDATE INBOUND STATUS
+	// =========================================================
+	if inboundHeader.Status == "complete" {
+		message := "Inbound " + inboundNo + " is already complete"
+
+		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+			"success": false,
+			"message": message,
+			"error":   message,
+		})
+	}
+
+	// =========================================================
+	// GET SUPPLIER
+	// =========================================================
 	var supplier models.Supplier
-	if err := c.DB.Debug().First(&supplier, "supplier_code = ?", payload.Supplier).Error; err != nil {
+
+	if err := c.DB.First(
+		&supplier,
+		"supplier_code = ?",
+		payload.Supplier,
+	).Error; err != nil {
+
 		if errors.Is(err, gorm.ErrRecordNotFound) {
-			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Supplier not found"})
-		}
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-	}
-
-	InboundHeader.InboundDate = payload.InboundDate
-	InboundHeader.Supplier = payload.Supplier
-	InboundHeader.SupplierId = int(supplier.ID)
-	InboundHeader.ReceiptID = payload.ReceiptID
-	InboundHeader.Type = payload.Type
-	InboundHeader.Remarks = payload.Remarks
-	InboundHeader.UpdatedBy = userID
-	InboundHeader.Transporter = payload.Transporter
-	InboundHeader.NoTruck = payload.NoTruck
-	InboundHeader.Driver = payload.Driver
-	InboundHeader.Container = payload.Container
-	InboundHeader.WhsCode = payload.WhsCode
-	InboundHeader.OwnerCode = payload.OwnerCode
-	InboundHeader.Origin = payload.Origin
-	InboundHeader.PoDate = payload.PoDate
-	InboundHeader.ArrivalTime = payload.ArrivalTime
-	InboundHeader.StartUnloading = payload.StartUnloading
-	InboundHeader.EndUnloading = payload.EndUnloading
-	InboundHeader.TruckSize = payload.TruckSize
-	InboundHeader.BLNo = payload.BLNo
-	InboundHeader.Koli = payload.Koli
-
-	if err := c.DB.Model(&models.InboundHeader{}).Where("id = ?", InboundHeader.ID).Updates(InboundHeader).Error; err != nil {
-		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-	}
-
-	var message string
-
-	if InboundHeader.Status == "complete" {
-		message = "Inbound " + inbound_no + " is already complete"
-		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": message, "message": message})
-	}
-
-	if InboundHeader.Status == "open" {
-
-		for _, item := range payload.References {
-
-			var InboundReference models.InboundReference
-			if err := c.DB.Debug().First(&InboundReference, "id = ?", item.ID).Error; err != nil {
-				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-			}
-			if InboundReference.ID == 0 {
-				InboundReference.InboundId = uint(InboundHeader.ID)
-				InboundReference.RefNo = item.RefNo
-				if err := c.DB.Create(&InboundReference).Error; err != nil {
-					return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-				}
-			} else {
-				InboundReference.RefNo = item.RefNo
-				if err := c.DB.Model(&models.InboundReference{}).Where("id = ?", InboundReference.ID).Updates(InboundReference).Error; err != nil {
-					return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-				}
-			}
+			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{
+				"success": false,
+				"error":   "Supplier not found",
+			})
 		}
 
-		for _, item := range payloadItem {
-			var inboundDetail models.InboundDetail
+		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+			"success": false,
+			"error":   err.Error(),
+		})
+	}
 
-			var product models.Product
-			if err := c.DB.Debug().First(&product, "item_code = ?", item.ItemCode).Error; err != nil {
-				if errors.Is(err, gorm.ErrRecordNotFound) {
-					return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{"error": "Product not found"})
+	// =========================================================
+	// PREPARE HEADER DATA
+	// =========================================================
+	inboundHeader.InboundDate = payload.InboundDate
+	inboundHeader.Supplier = payload.Supplier
+	inboundHeader.SupplierId = int(supplier.ID)
+	inboundHeader.ReceiptID = payload.ReceiptID
+	inboundHeader.Type = payload.Type
+	inboundHeader.Remarks = payload.Remarks
+	inboundHeader.UpdatedBy = userID
+	inboundHeader.Transporter = payload.Transporter
+	inboundHeader.NoTruck = payload.NoTruck
+	inboundHeader.Driver = payload.Driver
+	inboundHeader.Container = payload.Container
+	inboundHeader.WhsCode = payload.WhsCode
+	inboundHeader.OwnerCode = payload.OwnerCode
+	inboundHeader.Origin = payload.Origin
+	inboundHeader.PoDate = payload.PoDate
+	inboundHeader.ArrivalTime = payload.ArrivalTime
+	inboundHeader.StartUnloading = payload.StartUnloading
+	inboundHeader.EndUnloading = payload.EndUnloading
+	inboundHeader.TruckSize = payload.TruckSize
+	inboundHeader.BLNo = payload.BLNo
+	inboundHeader.Koli = payload.Koli
+
+	// =========================================================
+	// TRANSACTION
+	// =========================================================
+	responseStatus := fiber.StatusInternalServerError
+
+	err := c.DB.Transaction(func(tx *gorm.DB) error {
+
+		// =====================================================
+		// UPDATE HEADER
+		// Use map to update zero values
+		// =====================================================
+		headerUpdates := map[string]interface{}{
+			"inbound_date":    inboundHeader.InboundDate,
+			"supplier":        inboundHeader.Supplier,
+			"supplier_id":     inboundHeader.SupplierId,
+			"receipt_id":      inboundHeader.ReceiptID,
+			"type":            inboundHeader.Type,
+			"remarks":         inboundHeader.Remarks,
+			"updated_by":      userID,
+			"transporter":     inboundHeader.Transporter,
+			"no_truck":        inboundHeader.NoTruck,
+			"driver":          inboundHeader.Driver,
+			"container":       inboundHeader.Container,
+			"whs_code":        inboundHeader.WhsCode,
+			"owner_code":      inboundHeader.OwnerCode,
+			"origin":          inboundHeader.Origin,
+			"po_date":         inboundHeader.PoDate,
+			"arrival_time":    inboundHeader.ArrivalTime,
+			"start_unloading": inboundHeader.StartUnloading,
+			"end_unloading":   inboundHeader.EndUnloading,
+			"truck_size":      inboundHeader.TruckSize,
+			"bl_no":           inboundHeader.BLNo,
+			"koli":            inboundHeader.Koli,
+		}
+
+		if err := tx.Model(&models.InboundHeader{}).
+			Where("id = ?", inboundHeader.ID).
+			Updates(headerUpdates).Error; err != nil {
+			return err
+		}
+
+		// =====================================================
+		// OPEN STATUS: UPDATE REFERENCES AND DETAILS
+		// =====================================================
+		if inboundHeader.Status == "open" {
+
+			// =================================================
+			// REFERENCES
+			// =================================================
+			for _, item := range payload.References {
+
+				if item.ID == 0 {
+					// INSERT NEW REFERENCE
+					newReference := models.InboundReference{
+						InboundId: uint(inboundHeader.ID),
+						RefNo:     item.RefNo,
+					}
+
+					if err := tx.Create(&newReference).Error; err != nil {
+						return err
+					}
+
+				} else {
+					// UPDATE EXISTING REFERENCE
+					var reference models.InboundReference
+
+					if err := tx.First(
+						&reference,
+						"id = ? AND inbound_id = ?",
+						item.ID,
+						inboundHeader.ID,
+					).Error; err != nil {
+
+						if errors.Is(err, gorm.ErrRecordNotFound) {
+							responseStatus = fiber.StatusNotFound
+						}
+
+						return err
+					}
+
+					reference.RefNo = item.RefNo
+
+					if err := tx.Save(&reference).Error; err != nil {
+						return err
+					}
 				}
-				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
 			}
 
-			// Coba cari berdasarkan ID
-			err := c.DB.Debug().First(&inboundDetail, "id = ?", item.ID).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				// ❌ Tidak ditemukan → insert baru
-				newDetail := models.InboundDetail{
-					InboundId:    types.SnowflakeID(int64(InboundHeader.ID)),
-					InboundNo:    InboundHeader.InboundNo,
-					ItemId:       product.ID,
-					ItemCode:     item.ItemCode,
-					Barcode:      product.Barcode,
-					Quantity:     item.Quantity,
-					RcvLocation:  item.RcvLocation,
-					WhsCode:      InboundHeader.WhsCode,
-					RecDate:      item.RecDate,
-					Uom:          item.UOM,
-					IsSerial:     product.HasSerial,
-					RefNo:        item.RefNo,
-					RefId:        item.RefId,
-					OwnerCode:    InboundHeader.OwnerCode,
-					DivisionCode: item.Division,
-					QaStatus:     "A",
-					CreatedBy:    int(ctx.Locals("userID").(float64)),
-				}
-				if err := c.DB.Create(&newDetail).Error; err != nil {
-					return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
-				}
-			} else if err == nil {
-				// ✅ Ditemukan → update
-				inboundDetail.ItemId = product.ID
-				inboundDetail.ItemCode = item.ItemCode
-				inboundDetail.Barcode = product.Barcode
-				inboundDetail.Quantity = item.Quantity
-				inboundDetail.RcvLocation = item.RcvLocation
-				inboundDetail.WhsCode = InboundHeader.WhsCode
-				inboundDetail.RecDate = item.RecDate
-				inboundDetail.Uom = item.UOM
-				inboundDetail.IsSerial = product.HasSerial
-				inboundDetail.RefNo = item.RefNo
-				inboundDetail.RefId = item.RefId
-				inboundDetail.OwnerCode = InboundHeader.OwnerCode
-				inboundDetail.DivisionCode = item.Division
-				inboundDetail.QaStatus = "A"
-				inboundDetail.UpdatedBy = int(ctx.Locals("userID").(float64))
+			// =================================================
+			// INBOUND DETAILS
+			// =================================================
+			for _, item := range payload.Items {
 
-				if err := c.DB.Save(&inboundDetail).Error; err != nil {
-					return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+				// GET PRODUCT
+				var product models.Product
+
+				if err := tx.First(
+					&product,
+					"item_code = ?",
+					item.ItemCode,
+				).Error; err != nil {
+
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						responseStatus = fiber.StatusNotFound
+					}
+
+					return err
 				}
-			} else {
-				// ❌ Error lain
-				return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{"error": err.Error()})
+
+				if item.ID == 0 {
+
+					// =========================================
+					// INSERT NEW DETAIL
+					// =========================================
+					newDetail := models.InboundDetail{
+						InboundId:    types.SnowflakeID(int64(inboundHeader.ID)),
+						InboundNo:    inboundHeader.InboundNo,
+						ItemId:       product.ID,
+						ItemCode:     item.ItemCode,
+						Barcode:      product.Barcode,
+						Quantity:     item.Quantity,
+						RcvLocation:  item.RcvLocation,
+						WhsCode:      inboundHeader.WhsCode,
+						RecDate:      item.RecDate,
+						Uom:          item.UOM,
+						IsSerial:     product.HasSerial,
+						RefNo:        item.RefNo,
+						RefId:        item.RefId,
+						OwnerCode:    inboundHeader.OwnerCode,
+						DivisionCode: item.Division,
+						QaStatus:     "A",
+						CreatedBy:    userID,
+					}
+
+					if err := tx.Create(&newDetail).Error; err != nil {
+						return err
+					}
+
+				} else {
+
+					// =========================================
+					// UPDATE EXISTING DETAIL
+					// =========================================
+					var inboundDetail models.InboundDetail
+
+					if err := tx.First(
+						&inboundDetail,
+						"id = ? AND inbound_id = ?",
+						item.ID,
+						types.SnowflakeID(int64(inboundHeader.ID)),
+					).Error; err != nil {
+
+						if errors.Is(err, gorm.ErrRecordNotFound) {
+							responseStatus = fiber.StatusNotFound
+						}
+
+						return err
+					}
+
+					inboundDetail.ItemId = product.ID
+					inboundDetail.ItemCode = item.ItemCode
+					inboundDetail.Barcode = product.Barcode
+					inboundDetail.Quantity = item.Quantity
+					inboundDetail.RcvLocation = item.RcvLocation
+					inboundDetail.WhsCode = inboundHeader.WhsCode
+					inboundDetail.RecDate = item.RecDate
+					inboundDetail.Uom = item.UOM
+					inboundDetail.IsSerial = product.HasSerial
+					inboundDetail.RefNo = item.RefNo
+					inboundDetail.RefId = item.RefId
+					inboundDetail.OwnerCode = inboundHeader.OwnerCode
+					inboundDetail.DivisionCode = item.Division
+					inboundDetail.QaStatus = "A"
+					inboundDetail.UpdatedBy = userID
+
+					if err := tx.Save(&inboundDetail).Error; err != nil {
+						return err
+					}
+				}
 			}
 		}
 
-		message = "Update Inbound " + InboundHeader.InboundNo + " successfully"
-	} else {
-		message = "Update Inbound Header " + InboundHeader.InboundNo + " successfully"
+		return nil
+	})
+
+	// =========================================================
+	// HANDLE TRANSACTION ERROR
+	// =========================================================
+	if err != nil {
+		return ctx.Status(responseStatus).JSON(fiber.Map{
+			"success": false,
+			"message": "Failed to update inbound",
+			"error":   err.Error(),
+		})
 	}
 
-	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{"success": true, "message": message})
+	// =========================================================
+	// SUCCESS RESPONSE
+	// =========================================================
+	message := "Update Inbound Header " + inboundHeader.InboundNo + " successfully"
+
+	if inboundHeader.Status == "open" {
+		message = "Update Inbound " + inboundHeader.InboundNo + " successfully"
+	}
+
+	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
+		"success": true,
+		"message": message,
+	})
 }
 
 func (c *InboundController) GetAllListInbound(ctx *fiber.Ctx) error {

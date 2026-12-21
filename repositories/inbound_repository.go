@@ -220,10 +220,10 @@ func (r *InboundRepository) GetAllInbound() ([]ListInbound, error) {
 				SELECT inbound_id, COUNT(item_code) as total_line,SUM(quantity) total_qty 
 				FROM inbound_details GROUP BY inbound_id
 			),
-	inbound_barcode AS(
-			select inbound_id, sum(quantity) as qty_scan from inbound_barcodes
-			group by inbound_id
-	)
+			inbound_barcode AS(
+					select inbound_id, sum(quantity) as qty_scan from inbound_barcodes
+					group by inbound_id
+			)
 			SELECT a.id, a.inbound_no, a.receipt_id,
 			c.supplier_name, a.owner_code,
 			a.driver, a.truck_id, a.no_truck, a.inbound_date,
@@ -238,6 +238,7 @@ func (r *InboundRepository) GetAllInbound() ([]ListInbound, error) {
 			LEFT JOIN suppliers c ON a.supplier = c.supplier_code
 			LEFT JOIN transporters d ON a.transporter = d.transporter_code
 			LEFT JOIN inbound_barcode ib ON a.id = ib.inbound_id
+			WHERE a.inbound_date < '2026-01-01'
 			ORDER BY a.created_at DESC`
 
 	if err := r.db.Raw(sql).Scan(&listInbound).Error; err != nil {
