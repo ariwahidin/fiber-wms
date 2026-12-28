@@ -10,7 +10,7 @@ import (
 	"log"
 	"strconv"
 	"time"
-
+	"strings"
 	"github.com/gofiber/fiber/v2"
 	"gorm.io/gorm"
 )
@@ -333,6 +333,8 @@ func (c *InboundController) CreateInbound(ctx *fiber.Ctx) error {
 	})
 }
 
+
+
 func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 	inboundNo := ctx.Params("inbound_no")
 
@@ -363,24 +365,25 @@ func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 	// =========================================================
 	itemCodes := make(map[string]bool)
 
-	for _, item := range payload.Items {
-		if item.ItemCode == "" {
+	for i := range payload.Items {
+		itemCode := strings.TrimSpace(payload.Items[i].ItemCode)
+
+		if itemCode == "" {
 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 				"success": false,
 				"message": "Item code cannot be empty",
-				"error":   "Item code cannot be empty",
 			})
 		}
 
-		if itemCodes[item.ItemCode] {
+		if itemCodes[itemCode] {
 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 				"success": false,
-				"message": "Duplicate item code found: " + item.ItemCode,
-				"error":   "Duplicate item code",
+				"message": "Duplicate item code found: " + itemCode,
 			})
 		}
 
-		itemCodes[item.ItemCode] = true
+		itemCodes[itemCode] = true
+		payload.Items[i].ItemCode = itemCode
 	}
 
 	// =========================================================
@@ -478,7 +481,6 @@ func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 
 		// =====================================================
 		// UPDATE HEADER
-		// Use map to update zero values
 		// =====================================================
 		headerUpdates := map[string]interface{}{
 			"inbound_date":    inboundHeader.InboundDate,
@@ -521,7 +523,7 @@ func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 			for _, item := range payload.References {
 
 				if item.ID == 0 {
-					// INSERT NEW REFERENCE
+					// NEW REFERENCE
 					newReference := models.InboundReference{
 						InboundId: uint(inboundHeader.ID),
 						RefNo:     item.RefNo,
@@ -531,29 +533,62 @@ func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 						return err
 					}
 
-				} else {
-					// UPDATE EXISTING REFERENCE
-					var reference models.InboundReference
+					continue
+				}
 
-					if err := tx.First(
-						&reference,
-						"id = ? AND inbound_id = ?",
+				var reference models.InboundReference
+
+				err := tx.First(
+					&reference,
+					"id = ? AND inbound_id = ?",
+					item.ID,
+					inboundHeader.ID,
+				).Error
+
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+
+					// CHECK WHETHER ID BELONGS TO ANOTHER INBOUND
+					var existingReference models.InboundReference
+
+					globalErr := tx.First(
+						&existingReference,
+						"id = ?",
 						item.ID,
-						inboundHeader.ID,
-					).Error; err != nil {
+					).Error
 
-						if errors.Is(err, gorm.ErrRecordNotFound) {
-							responseStatus = fiber.StatusNotFound
-						}
+					if globalErr == nil {
+						responseStatus = fiber.StatusConflict
+						return errors.New(
+							"reference ID belongs to another inbound",
+						)
+					}
 
+					if !errors.Is(globalErr, gorm.ErrRecordNotFound) {
+						return globalErr
+					}
+
+					// ID DOES NOT EXIST: INSERT NEW REFERENCE
+					newReference := models.InboundReference{
+						InboundId: uint(inboundHeader.ID),
+						RefNo:     item.RefNo,
+					}
+
+					if err := tx.Create(&newReference).Error; err != nil {
 						return err
 					}
 
-					reference.RefNo = item.RefNo
+					continue
+				}
 
-					if err := tx.Save(&reference).Error; err != nil {
-						return err
-					}
+				if err != nil {
+					return err
+				}
+
+				// EXISTING REFERENCE: UPDATE
+				reference.RefNo = item.RefNo
+
+				if err := tx.Save(&reference).Error; err != nil {
+					return err
 				}
 			}
 
@@ -562,7 +597,9 @@ func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 			// =================================================
 			for _, item := range payload.Items {
 
+				// =============================================
 				// GET PRODUCT
+				// =============================================
 				var product models.Product
 
 				if err := tx.First(
@@ -578,10 +615,77 @@ func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 					return err
 				}
 
+				// =============================================
+				// ID = 0: INSERT NEW DETAIL
+				// =============================================
 				if item.ID == 0 {
 
+					newDetail := models.InboundDetail{
+						InboundId:    types.SnowflakeID(int64(inboundHeader.ID)),
+						InboundNo:    inboundHeader.InboundNo,
+						ItemId:       product.ID,
+						ItemCode:     item.ItemCode,
+						Barcode:      product.Barcode,
+						Quantity:     item.Quantity,
+						RcvLocation:  item.RcvLocation,
+						WhsCode:      inboundHeader.WhsCode,
+						RecDate:      item.RecDate,
+						Uom:          item.UOM,
+						IsSerial:     product.HasSerial,
+						RefNo:        item.RefNo,
+						RefId:        item.RefId,
+						OwnerCode:    inboundHeader.OwnerCode,
+						DivisionCode: item.Division,
+						QaStatus:     "A",
+						CreatedBy:    userID,
+					}
+
+					if err := tx.Create(&newDetail).Error; err != nil {
+						return err
+					}
+
+					continue
+				}
+
+				// =============================================
+				// CHECK EXISTING DETAIL IN THIS INBOUND
+				// =============================================
+				var inboundDetail models.InboundDetail
+
+				err := tx.First(
+					&inboundDetail,
+					"id = ? AND inbound_id = ?",
+					item.ID,
+					types.SnowflakeID(int64(inboundHeader.ID)),
+				).Error
+
+				// =============================================
+				// RECORD NOT FOUND IN THIS INBOUND
+				// =============================================
+				if errors.Is(err, gorm.ErrRecordNotFound) {
+
+					// CHECK WHETHER ID EXISTS IN ANOTHER INBOUND
+					var existingDetail models.InboundDetail
+
+					globalErr := tx.First(
+						&existingDetail,
+						"id = ?",
+						item.ID,
+					).Error
+
+					if globalErr == nil {
+						responseStatus = fiber.StatusConflict
+						return errors.New(
+							"inbound detail ID belongs to another inbound",
+						)
+					}
+
+					if !errors.Is(globalErr, gorm.ErrRecordNotFound) {
+						return globalErr
+					}
+
 					// =========================================
-					// INSERT NEW DETAIL
+					// ID DOES NOT EXIST: INSERT NEW DETAIL
 					// =========================================
 					newDetail := models.InboundDetail{
 						InboundId:    types.SnowflakeID(int64(inboundHeader.ID)),
@@ -607,46 +711,34 @@ func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 						return err
 					}
 
-				} else {
+					continue
+				}
 
-					// =========================================
-					// UPDATE EXISTING DETAIL
-					// =========================================
-					var inboundDetail models.InboundDetail
+				if err != nil {
+					return err
+				}
 
-					if err := tx.First(
-						&inboundDetail,
-						"id = ? AND inbound_id = ?",
-						item.ID,
-						types.SnowflakeID(int64(inboundHeader.ID)),
-					).Error; err != nil {
+				// =============================================
+				// EXISTING DETAIL: UPDATE
+				// =============================================
+				inboundDetail.ItemId = product.ID
+				inboundDetail.ItemCode = item.ItemCode
+				inboundDetail.Barcode = product.Barcode
+				inboundDetail.Quantity = item.Quantity
+				inboundDetail.RcvLocation = item.RcvLocation
+				inboundDetail.WhsCode = inboundHeader.WhsCode
+				inboundDetail.RecDate = item.RecDate
+				inboundDetail.Uom = item.UOM
+				inboundDetail.IsSerial = product.HasSerial
+				inboundDetail.RefNo = item.RefNo
+				inboundDetail.RefId = item.RefId
+				inboundDetail.OwnerCode = inboundHeader.OwnerCode
+				inboundDetail.DivisionCode = item.Division
+				inboundDetail.QaStatus = "A"
+				inboundDetail.UpdatedBy = userID
 
-						if errors.Is(err, gorm.ErrRecordNotFound) {
-							responseStatus = fiber.StatusNotFound
-						}
-
-						return err
-					}
-
-					inboundDetail.ItemId = product.ID
-					inboundDetail.ItemCode = item.ItemCode
-					inboundDetail.Barcode = product.Barcode
-					inboundDetail.Quantity = item.Quantity
-					inboundDetail.RcvLocation = item.RcvLocation
-					inboundDetail.WhsCode = inboundHeader.WhsCode
-					inboundDetail.RecDate = item.RecDate
-					inboundDetail.Uom = item.UOM
-					inboundDetail.IsSerial = product.HasSerial
-					inboundDetail.RefNo = item.RefNo
-					inboundDetail.RefId = item.RefId
-					inboundDetail.OwnerCode = inboundHeader.OwnerCode
-					inboundDetail.DivisionCode = item.Division
-					inboundDetail.QaStatus = "A"
-					inboundDetail.UpdatedBy = userID
-
-					if err := tx.Save(&inboundDetail).Error; err != nil {
-						return err
-					}
+				if err := tx.Save(&inboundDetail).Error; err != nil {
+					return err
 				}
 			}
 		}
@@ -679,6 +771,353 @@ func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
 		"message": message,
 	})
 }
+
+// func (c *InboundController) UpdateInboundByID(ctx *fiber.Ctx) error {
+// 	inboundNo := ctx.Params("inbound_no")
+
+// 	var payload Inbound
+
+// 	if err := ctx.BodyParser(&payload); err != nil {
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+// 			"success": false,
+// 			"error":   err.Error(),
+// 		})
+// 	}
+
+// 	// =========================================================
+// 	// VALIDATE USER
+// 	// =========================================================
+// 	userIDValue, ok := ctx.Locals("userID").(float64)
+// 	if !ok {
+// 		return ctx.Status(fiber.StatusUnauthorized).JSON(fiber.Map{
+// 			"success": false,
+// 			"message": "Unauthorized",
+// 		})
+// 	}
+
+// 	userID := int(userIDValue)
+
+// 	// =========================================================
+// 	// VALIDATE DUPLICATE ITEM CODE
+// 	// =========================================================
+// 	itemCodes := make(map[string]bool)
+
+// 	for _, item := range payload.Items {
+// 		if item.ItemCode == "" {
+// 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+// 				"success": false,
+// 				"message": "Item code cannot be empty",
+// 				"error":   "Item code cannot be empty",
+// 			})
+// 		}
+
+// 		if itemCodes[item.ItemCode] {
+// 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+// 				"success": false,
+// 				"message": "Duplicate item code found: " + item.ItemCode,
+// 				"error":   "Duplicate item code",
+// 			})
+// 		}
+
+// 		itemCodes[item.ItemCode] = true
+// 	}
+
+// 	// =========================================================
+// 	// GET INBOUND HEADER
+// 	// =========================================================
+// 	var inboundHeader models.InboundHeader
+
+// 	if err := c.DB.First(
+// 		&inboundHeader,
+// 		"inbound_no = ?",
+// 		inboundNo,
+// 	).Error; err != nil {
+
+// 		if errors.Is(err, gorm.ErrRecordNotFound) {
+// 			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{
+// 				"success": false,
+// 				"error":   "Inbound not found",
+// 			})
+// 		}
+
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+// 			"success": false,
+// 			"error":   err.Error(),
+// 		})
+// 	}
+
+// 	// =========================================================
+// 	// VALIDATE INBOUND STATUS
+// 	// =========================================================
+// 	if inboundHeader.Status == "complete" {
+// 		message := "Inbound " + inboundNo + " is already complete"
+
+// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+// 			"success": false,
+// 			"message": message,
+// 			"error":   message,
+// 		})
+// 	}
+
+// 	// =========================================================
+// 	// GET SUPPLIER
+// 	// =========================================================
+// 	var supplier models.Supplier
+
+// 	if err := c.DB.First(
+// 		&supplier,
+// 		"supplier_code = ?",
+// 		payload.Supplier,
+// 	).Error; err != nil {
+
+// 		if errors.Is(err, gorm.ErrRecordNotFound) {
+// 			return ctx.Status(fiber.StatusNotFound).JSON(fiber.Map{
+// 				"success": false,
+// 				"error":   "Supplier not found",
+// 			})
+// 		}
+
+// 		return ctx.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+// 			"success": false,
+// 			"error":   err.Error(),
+// 		})
+// 	}
+
+// 	// =========================================================
+// 	// PREPARE HEADER DATA
+// 	// =========================================================
+// 	inboundHeader.InboundDate = payload.InboundDate
+// 	inboundHeader.Supplier = payload.Supplier
+// 	inboundHeader.SupplierId = int(supplier.ID)
+// 	inboundHeader.ReceiptID = payload.ReceiptID
+// 	inboundHeader.Type = payload.Type
+// 	inboundHeader.Remarks = payload.Remarks
+// 	inboundHeader.UpdatedBy = userID
+// 	inboundHeader.Transporter = payload.Transporter
+// 	inboundHeader.NoTruck = payload.NoTruck
+// 	inboundHeader.Driver = payload.Driver
+// 	inboundHeader.Container = payload.Container
+// 	inboundHeader.WhsCode = payload.WhsCode
+// 	inboundHeader.OwnerCode = payload.OwnerCode
+// 	inboundHeader.Origin = payload.Origin
+// 	inboundHeader.PoDate = payload.PoDate
+// 	inboundHeader.ArrivalTime = payload.ArrivalTime
+// 	inboundHeader.StartUnloading = payload.StartUnloading
+// 	inboundHeader.EndUnloading = payload.EndUnloading
+// 	inboundHeader.TruckSize = payload.TruckSize
+// 	inboundHeader.BLNo = payload.BLNo
+// 	inboundHeader.Koli = payload.Koli
+
+// 	// =========================================================
+// 	// TRANSACTION
+// 	// =========================================================
+// 	responseStatus := fiber.StatusInternalServerError
+
+// 	err := c.DB.Transaction(func(tx *gorm.DB) error {
+
+// 		// =====================================================
+// 		// UPDATE HEADER
+// 		// Use map to update zero values
+// 		// =====================================================
+// 		headerUpdates := map[string]interface{}{
+// 			"inbound_date":    inboundHeader.InboundDate,
+// 			"supplier":        inboundHeader.Supplier,
+// 			"supplier_id":     inboundHeader.SupplierId,
+// 			"receipt_id":      inboundHeader.ReceiptID,
+// 			"type":            inboundHeader.Type,
+// 			"remarks":         inboundHeader.Remarks,
+// 			"updated_by":      userID,
+// 			"transporter":     inboundHeader.Transporter,
+// 			"no_truck":        inboundHeader.NoTruck,
+// 			"driver":          inboundHeader.Driver,
+// 			"container":       inboundHeader.Container,
+// 			"whs_code":        inboundHeader.WhsCode,
+// 			"owner_code":      inboundHeader.OwnerCode,
+// 			"origin":          inboundHeader.Origin,
+// 			"po_date":         inboundHeader.PoDate,
+// 			"arrival_time":    inboundHeader.ArrivalTime,
+// 			"start_unloading": inboundHeader.StartUnloading,
+// 			"end_unloading":   inboundHeader.EndUnloading,
+// 			"truck_size":      inboundHeader.TruckSize,
+// 			"bl_no":           inboundHeader.BLNo,
+// 			"koli":            inboundHeader.Koli,
+// 		}
+
+// 		if err := tx.Model(&models.InboundHeader{}).
+// 			Where("id = ?", inboundHeader.ID).
+// 			Updates(headerUpdates).Error; err != nil {
+// 			return err
+// 		}
+
+// 		// =====================================================
+// 		// OPEN STATUS: UPDATE REFERENCES AND DETAILS
+// 		// =====================================================
+// 		if inboundHeader.Status == "open" {
+
+// 			// =================================================
+// 			// REFERENCES
+// 			// =================================================
+// 			for _, item := range payload.References {
+
+// 				if item.ID == 0 {
+// 					// INSERT NEW REFERENCE
+// 					newReference := models.InboundReference{
+// 						InboundId: uint(inboundHeader.ID),
+// 						RefNo:     item.RefNo,
+// 					}
+
+// 					if err := tx.Create(&newReference).Error; err != nil {
+// 						return err
+// 					}
+
+// 				} else {
+// 					// UPDATE EXISTING REFERENCE
+// 					var reference models.InboundReference
+
+// 					if err := tx.First(
+// 						&reference,
+// 						"id = ? AND inbound_id = ?",
+// 						item.ID,
+// 						inboundHeader.ID,
+// 					).Error; err != nil {
+
+// 						if errors.Is(err, gorm.ErrRecordNotFound) {
+// 							responseStatus = fiber.StatusNotFound
+// 						}
+
+// 						return err
+// 					}
+
+// 					reference.RefNo = item.RefNo
+
+// 					if err := tx.Save(&reference).Error; err != nil {
+// 						return err
+// 					}
+// 				}
+// 			}
+
+// 			// =================================================
+// 			// INBOUND DETAILS
+// 			// =================================================
+// 			for _, item := range payload.Items {
+
+// 				// GET PRODUCT
+// 				var product models.Product
+
+// 				if err := tx.First(
+// 					&product,
+// 					"item_code = ?",
+// 					item.ItemCode,
+// 				).Error; err != nil {
+
+// 					if errors.Is(err, gorm.ErrRecordNotFound) {
+// 						responseStatus = fiber.StatusNotFound
+// 					}
+
+// 					return err
+// 				}
+
+// 				if item.ID == 0 {
+
+// 					// =========================================
+// 					// INSERT NEW DETAIL
+// 					// =========================================
+// 					newDetail := models.InboundDetail{
+// 						InboundId:    types.SnowflakeID(int64(inboundHeader.ID)),
+// 						InboundNo:    inboundHeader.InboundNo,
+// 						ItemId:       product.ID,
+// 						ItemCode:     item.ItemCode,
+// 						Barcode:      product.Barcode,
+// 						Quantity:     item.Quantity,
+// 						RcvLocation:  item.RcvLocation,
+// 						WhsCode:      inboundHeader.WhsCode,
+// 						RecDate:      item.RecDate,
+// 						Uom:          item.UOM,
+// 						IsSerial:     product.HasSerial,
+// 						RefNo:        item.RefNo,
+// 						RefId:        item.RefId,
+// 						OwnerCode:    inboundHeader.OwnerCode,
+// 						DivisionCode: item.Division,
+// 						QaStatus:     "A",
+// 						CreatedBy:    userID,
+// 					}
+
+// 					if err := tx.Create(&newDetail).Error; err != nil {
+// 						return err
+// 					}
+
+// 				} else {
+
+// 					// =========================================
+// 					// UPDATE EXISTING DETAIL
+// 					// =========================================
+// 					var inboundDetail models.InboundDetail
+
+// 					if err := tx.First(
+// 						&inboundDetail,
+// 						"id = ? AND inbound_id = ?",
+// 						item.ID,
+// 						types.SnowflakeID(int64(inboundHeader.ID)),
+// 					).Error; err != nil {
+
+// 						if errors.Is(err, gorm.ErrRecordNotFound) {
+// 							responseStatus = fiber.StatusNotFound
+// 						}
+
+// 						return err
+// 					}
+
+// 					inboundDetail.ItemId = product.ID
+// 					inboundDetail.ItemCode = item.ItemCode
+// 					inboundDetail.Barcode = product.Barcode
+// 					inboundDetail.Quantity = item.Quantity
+// 					inboundDetail.RcvLocation = item.RcvLocation
+// 					inboundDetail.WhsCode = inboundHeader.WhsCode
+// 					inboundDetail.RecDate = item.RecDate
+// 					inboundDetail.Uom = item.UOM
+// 					inboundDetail.IsSerial = product.HasSerial
+// 					inboundDetail.RefNo = item.RefNo
+// 					inboundDetail.RefId = item.RefId
+// 					inboundDetail.OwnerCode = inboundHeader.OwnerCode
+// 					inboundDetail.DivisionCode = item.Division
+// 					inboundDetail.QaStatus = "A"
+// 					inboundDetail.UpdatedBy = userID
+
+// 					if err := tx.Save(&inboundDetail).Error; err != nil {
+// 						return err
+// 					}
+// 				}
+// 			}
+// 		}
+
+// 		return nil
+// 	})
+
+// 	// =========================================================
+// 	// HANDLE TRANSACTION ERROR
+// 	// =========================================================
+// 	if err != nil {
+// 		return ctx.Status(responseStatus).JSON(fiber.Map{
+// 			"success": false,
+// 			"message": "Failed to update inbound",
+// 			"error":   err.Error(),
+// 		})
+// 	}
+
+// 	// =========================================================
+// 	// SUCCESS RESPONSE
+// 	// =========================================================
+// 	message := "Update Inbound Header " + inboundHeader.InboundNo + " successfully"
+
+// 	if inboundHeader.Status == "open" {
+// 		message = "Update Inbound " + inboundHeader.InboundNo + " successfully"
+// 	}
+
+// 	return ctx.Status(fiber.StatusOK).JSON(fiber.Map{
+// 		"success": true,
+// 		"message": message,
+// 	})
+// }
 
 func (c *InboundController) GetAllListInbound(ctx *fiber.Ctx) error {
 
