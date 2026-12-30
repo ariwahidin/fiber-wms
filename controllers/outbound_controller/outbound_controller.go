@@ -162,13 +162,20 @@ func (c *OutboundController) CreateOutbound(ctx *fiber.Ctx) error {
 		}
 
 		key := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s", item.ItemCode, item.UOM, item.LotNumber, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber)
+		errKey := fmt.Sprintf("Duplicate item with code %s,  uom %s, lot number %s, expiration date %s, carton number %s, case number %s, serial number %s",
+			item.ItemCode, item.UOM, item.LotNumber, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber)
+
+		if item.Location != "" {
+			key = fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s", item.ItemCode, item.UOM, item.LotNumber, item.Location, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber)
+			errKey = fmt.Sprintf("Duplicate item with code %s,  uom %s, lot number %s, location %s, expiration date %s, carton number %s, case number %s, serial number %s",
+				item.ItemCode, item.UOM, item.LotNumber, item.Location, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber)
+		}
 
 		if itemCodes[key] {
 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 				"success": false,
 				"message": "Duplicate item found: " + item.ItemCode,
-				"error": fmt.Sprintf("Duplicate item with code %s,  uom %s, lot number %s, expiration date %s, carton number %s, case number %s, serial number %s",
-					item.ItemCode, item.UOM, item.LotNumber, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber),
+				"error":   errKey,
 			})
 		}
 
@@ -641,46 +648,6 @@ func (c *OutboundController) UpdateOutboundByID(ctx *fiber.Ctx) error {
 			})
 		}
 
-		// if InventoryPolicy.UseLotNo {
-		// 	if item.LotNumber == "" {
-		// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-		// 			"success": false,
-		// 			"message": "Lot number cannot be empty",
-		// 			"error":   "Lot number cannot be empty",
-		// 		})
-		// 	}
-		// }
-
-		// if InventoryPolicy.UseProductionDate {
-		// 	if item.ProdDate == "" {
-		// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-		// 			"success": false,
-		// 			"message": "Production date cannot be empty",
-		// 			"error":   "Production date cannot be empty",
-		// 		})
-		// 	}
-		// }
-
-		// if InventoryPolicy.UseReceiveLocation {
-		// 	if item.Location == "" {
-		// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-		// 			"success": false,
-		// 			"message": "Receive location cannot be empty",
-		// 			"error":   "Receive location cannot be empty",
-		// 		})
-		// 	}
-		// }
-
-		// if InventoryPolicy.UseFEFO {
-		// 	if item.ExpDate == "" {
-		// 		return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-		// 			"success": false,
-		// 			"message": "Expiration date cannot be empty",
-		// 			"error":   "Expiration date cannot be empty",
-		// 		})
-		// 	}
-		// }
-
 		if item.ItemCode == "" {
 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 				"success": false,
@@ -699,14 +666,34 @@ func (c *OutboundController) UpdateOutboundByID(ctx *fiber.Ctx) error {
 
 		// itemCodes[item.ItemCode] = true // tandai sebagai sudah ditemukan
 
+		// key := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s", item.ItemCode, item.UOM, item.LotNumber, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber)
+
+		// if itemCodes[key] {
+		// 	return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+		// 		"success": false,
+		// 		"message": "Duplicate item found: " + item.ItemCode,
+		// 		"error": fmt.Sprintf("Duplicate item with code %s,  uom %s, lot number %s, expiration date %s, carton number %s, case number %s, serial number %s",
+		// 			item.ItemCode, item.UOM, item.LotNumber, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber),
+		// 	})
+		// }
+
+		// itemCodes[key] = true
+
 		key := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s", item.ItemCode, item.UOM, item.LotNumber, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber)
+		errKey := fmt.Sprintf("Duplicate item with code %s,  uom %s, lot number %s, expiration date %s, carton number %s, case number %s, serial number %s",
+			item.ItemCode, item.UOM, item.LotNumber, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber)
+
+		if item.Location != "" {
+			key = fmt.Sprintf("%s|%s|%s|%s|%s|%s|%s|%s", item.ItemCode, item.UOM, item.LotNumber, item.Location, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber)
+			errKey = fmt.Sprintf("Duplicate item with code %s,  uom %s, lot number %s, location %s, expiration date %s, carton number %s, case number %s, serial number %s",
+				item.ItemCode, item.UOM, item.LotNumber, item.Location, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber)
+		}
 
 		if itemCodes[key] {
 			return ctx.Status(fiber.StatusBadRequest).JSON(fiber.Map{
 				"success": false,
 				"message": "Duplicate item found: " + item.ItemCode,
-				"error": fmt.Sprintf("Duplicate item with code %s,  uom %s, lot number %s, expiration date %s, carton number %s, case number %s, serial number %s",
-					item.ItemCode, item.UOM, item.LotNumber, item.ExpDate, item.CartonNumber, item.CaseNumber, item.SerialNumber),
+				"error":   errKey,
 			})
 		}
 
