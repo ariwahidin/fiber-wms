@@ -38,7 +38,6 @@ func SetupMobileInventoryRoutes(app *fiber.App) {
 	api.Post("/inventory/item/barcode", mobileInventoryController.GetInventoryByItem)
 	api.Get("/inventory/location/pallets", mobileInventoryController.GetPalletsByLocation)
 	api.Get("/inventory/location/:location", mobileInventoryController.GetItemsByLocation)
-	// api.Post("/inventory/dummy", mobileInventoryController.CreateDummyInventory)
 	api.Post("/inventory/location/barcode", mobileInventoryController.GetItemsByLocationAndBarcode)
 	api.Post("/inventory/transfer/location/barcode", mobileInventoryController.ConfirmTransferByLocationAndBarcode)
 	api.Post("/inventory/transfer-by-inventory-id", mobileInventoryController.ConfirmTransferByInventoryID)
