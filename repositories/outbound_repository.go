@@ -1073,6 +1073,7 @@ func (r *OutboundRepository) GetPackingSummary() ([]PackingSummary, error) {
 }
 
 type PackingItem struct {
+	PONoDeliveryOrder  string    `json:"po_no_delivery_order"`
 	PackingNo          string    `json:"packing_no"`
 	PackingDate        time.Time `json:"packing_date"`
 	CustAddress        string    `json:"cust_address"`
@@ -1119,7 +1120,8 @@ func (r *OutboundRepository) GetPackingItemsList(outboundID int, packingNo strin
 	var result []PackingItem
 
 	sql := `
-		 SELECT         
+		 SELECT     
+		 		e.po_no_delivery_order,    
 				a.packing_no,
                 c.created_at as packing_date,
                 e.cust_address,
@@ -1162,6 +1164,7 @@ func (r *OutboundRepository) GetPackingItemsList(outboundID int, packingNo strin
         LEFT JOIN transporters h ON e.transporter_code = h.transporter_code
         WHERE a.outbound_id = ? AND a.packing_no = ?
         GROUP BY
+				e.po_no_delivery_order,
                 a.item_id,
                 a.item_code,
                 b.barcode,

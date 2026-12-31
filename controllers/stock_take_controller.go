@@ -862,30 +862,44 @@ func (c *StockTakeController) GetStockTakeDetail(ctx *fiber.Ctx) error {
 	}})
 }
 
-// StockTakePrintRow adalah hasil untuk halaman print, di-filter by Row terpilih.
+// StockTakePrintRow adalah hasil untuk halaman print.
 type StockTakePrintRow struct {
-	Location   string `json:"location"`
-	ItemCode   string `json:"item_code"`
-	ItemName   string `json:"item_name"`
-	Division   string `json:"division"`
-	SystemQty  int    `json:"system_qty"`
-	CountedQty int    `json:"counted_qty"`
-	Difference int    `json:"difference"`
+	Location     string `json:"location"`
+	ItemCode     string `json:"item_code"`
+	ItemName     string `json:"item_name"`
+	Division     string `json:"division"`
+	UnitModel    string `json:"unit_model"`
+	CaseNumber   string `json:"case_number"`
+	SerialNumber string `json:"serial_number"`
+	SystemQty    int    `json:"system_qty"`
+	CountedQty   int    `json:"counted_qty"`
+	Difference   int    `json:"difference"`
 }
 
 func (c *StockTakeController) GetStockTakePrintDetail(ctx *fiber.Ctx) error {
 	code := ctx.Params("code")
 	rowsParam := ctx.Query("rows")
 
+	// Get Stock Take Header
 	var stockTake models.StockTake
-	if err := c.DB.Select("id, code, created_at, updated_at").First(&stockTake, "code = ?", code).Error; err != nil {
-		return ctx.Status(404).JSON(fiber.Map{"success": false, "message": "Not found"})
+
+	if err := c.DB.
+		Select("id, code, created_at, updated_at").
+		First(&stockTake, "code = ?", code).Error; err != nil {
+
+		return ctx.Status(404).JSON(fiber.Map{
+			"success": false,
+			"message": "Not found",
+		})
 	}
 
+	// Parse selected rows
 	var selectedRows []string
+
 	if rowsParam != "" {
 		for _, r := range strings.Split(rowsParam, ",") {
 			r = strings.TrimSpace(r)
+
 			if r != "" {
 				selectedRows = append(selectedRows, r)
 			}
@@ -897,37 +911,124 @@ func (c *StockTakeController) GetStockTakePrintDetail(ctx *fiber.Ctx) error {
 	query := `
 		SELECT
 			sti.location,
+
 			ISNULL(p.item_code, '') AS item_code,
 			ISNULL(p.item_name, '') AS item_name,
-			ISNULL(sti.division_code, '') AS [division],
-			SUM(sti.system_qty)     AS system_qty,
-			SUM(sti.counted_qty)    AS counted_qty,
-			SUM(sti.difference)     AS difference
+			ISNULL(p.unit_model, '') AS unit_model,
+			ISNULL(sti.division_code, '') AS division,
+
+			-- Case Number dari inventories
+			ISNULL(
+				(
+					SELECT STRING_AGG(x.case_number, ', ')
+					FROM (
+						SELECT DISTINCT
+							CAST(
+								NULLIF(
+									LTRIM(RTRIM(i.case_number)),
+									''
+								) AS NVARCHAR(MAX)
+							) AS case_number
+						FROM stock_take_items sti2
+						INNER JOIN inventories i
+							ON i.id = sti2.inventory_id
+						WHERE sti2.stock_take_id = sti.stock_take_id
+						  AND sti2.location = sti.location
+						  AND sti2.item_id = sti.item_id
+						  AND sti2.division_code = sti.division_code
+						  AND sti2.deleted_at IS NULL
+						  AND i.deleted_at IS NULL
+						  AND NULLIF(
+								LTRIM(RTRIM(i.case_number)),
+								''
+						  ) IS NOT NULL
+					) x
+				),
+				''
+			) AS case_number,
+
+			-- Serial Number dari inventory_serials
+			ISNULL(
+				(
+					SELECT STRING_AGG(x.serial_number, ', ')
+					FROM (
+						SELECT DISTINCT
+							CAST(
+								NULLIF(
+									LTRIM(RTRIM(s.serial_number)),
+									''
+								) AS NVARCHAR(MAX)
+							) AS serial_number
+						FROM stock_take_items sti2
+						INNER JOIN inventory_serials s
+							ON s.inventory_id = sti2.inventory_id
+						WHERE sti2.stock_take_id = sti.stock_take_id
+						  AND sti2.location = sti.location
+						  AND sti2.item_id = sti.item_id
+						  AND sti2.division_code = sti.division_code
+						  AND sti2.deleted_at IS NULL
+						  AND s.deleted_at IS NULL
+						  AND NULLIF(
+								LTRIM(RTRIM(s.serial_number)),
+								''
+						  ) IS NOT NULL
+					) x
+				),
+				''
+			) AS serial_number,
+
+			-- Quantity tetap dari stock_take_items
+			SUM(sti.system_qty) AS system_qty,
+			SUM(sti.counted_qty) AS counted_qty,
+			SUM(sti.difference) AS difference
+
 		FROM stock_take_items sti
-		LEFT JOIN products p ON p.id = sti.item_id
-		LEFT JOIN locations l ON l.location_code = sti.location
+
+		LEFT JOIN products p
+			ON p.id = sti.item_id
+
+		LEFT JOIN locations l
+			ON l.location_code = sti.location
+
 		WHERE sti.stock_take_id = ?
 		  AND sti.deleted_at IS NULL
 	`
 
-	// Kalau user pilih Row tertentu, filter di sini. Kalau kosong (misal
-	// dipanggil tanpa modal), tampilkan semua row.
+	// Filter berdasarkan Row yang dipilih
 	if len(selectedRows) > 0 {
 		placeholders := make([]string, len(selectedRows))
+
 		for i, r := range selectedRows {
 			placeholders[i] = "?"
 			args = append(args, r)
 		}
-		query += " AND l.row IN (" + strings.Join(placeholders, ",") + ")"
+
+		query += `
+			AND l.row IN (` + strings.Join(placeholders, ",") + `)
+		`
 	}
 
 	query += `
-		GROUP BY sti.location, p.item_code, p.item_name, sti.division_code
-		ORDER BY sti.location ASC
+		GROUP BY
+			sti.stock_take_id,
+			sti.location,
+			sti.item_id,
+			p.item_code,
+			p.item_name,
+			p.unit_model,
+			sti.division_code
+
+		ORDER BY
+			sti.location ASC,
+			p.item_code ASC
 	`
 
-	var rows []StockTakePrintRow
-	if err := c.DB.Debug().Raw(query, args...).Scan(&rows).Error; err != nil {
+	var result []StockTakePrintRow
+
+	if err := c.DB.Debug().
+		Raw(query, args...).
+		Scan(&result).Error; err != nil {
+
 		return ctx.Status(500).JSON(fiber.Map{
 			"success": false,
 			"message": "Failed to fetch print data",
@@ -938,8 +1039,8 @@ func (c *StockTakeController) GetStockTakePrintDetail(ctx *fiber.Ctx) error {
 	return ctx.JSON(fiber.Map{
 		"success":    true,
 		"stock_take": stockTake,
-		"data":       rows,
-		"rows":       selectedRows, // dikirim balik biar FE gampang render header "Row: A, B, C"
+		"data":       result,
+		"rows":       selectedRows,
 	})
 }
 
