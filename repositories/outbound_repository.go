@@ -1320,9 +1320,8 @@ func (r *OutboundRepository) GetOutboundListWithFilter(params OutboundFilterPara
 	var outboundList []OutboundList
 	var args []interface{}
 
-	// Date range
 	startDate := "DATEADD(day, -7, CAST(GETDATE() AS DATE))"
-	endDate := "CAST(GETDATE() AS DATE)"
+	endDate := "DATEADD(day, 1, CAST(GETDATE() AS DATE))"
 	if params.StartDate != "" {
 		startDate = "?"
 		args = append(args, params.StartDate)
@@ -1332,167 +1331,366 @@ func (r *OutboundRepository) GetOutboundListWithFilter(params OutboundFilterPara
 		args = append(args, params.EndDate)
 	}
 
-	// Status filter
-	statusWhere := ""
-	if len(params.Statuses) > 0 {
-		placeholders := make([]string, len(params.Statuses))
-		for i, s := range params.Statuses {
-			placeholders[i] = "?"
-			args = append(args, s)
-		}
-		statusWhere = "AND status IN (" + strings.Join(placeholders, ", ") + ")"
+	// Urutan kondisi harus sama dengan urutan parameter di args.
+	where := []string{
+		"a.deleted_at IS NULL",
+		"a.outbound_date >= " + startDate,
+		"a.outbound_date < " + endDate,
 	}
 
-	// Order Type filter
-	orderTypeWhere := ""
-	if len(params.OrderTypes) > 0 {
-		placeholders := make([]string, len(params.OrderTypes))
-		for i, s := range params.OrderTypes {
-			placeholders[i] = "?"
-			args = append(args, s)
-		}
-		orderTypeWhere = "AND order_type IN (" + strings.Join(placeholders, ", ") + ")"
+	// Hanya dipanggil untuk daftar yang tidak kosong.
+	placeholders := func(n int) string {
+		return "?" + strings.Repeat(", ?", n-1)
 	}
 
-	// Header search (HARUS di-append sebelum ownerWhere, karena di teks SQL
-	// baseSearch muncul duluan baru ownerWhere)
-	baseSearch := ""
-	if params.Search != "" {
-		baseSearch = "AND (outbound_no LIKE ? OR shipment_id LIKE ? OR customer_code LIKE ?)"
-		like := "%" + params.Search + "%"
+	if n := len(params.Statuses); n > 0 {
+		where = append(where, "a.status IN ("+placeholders(n)+")")
+		for _, status := range params.Statuses {
+			args = append(args, status)
+		}
+	}
+	if n := len(params.OrderTypes); n > 0 {
+		where = append(where, "a.order_type IN ("+placeholders(n)+")")
+		for _, orderType := range params.OrderTypes {
+			args = append(args, orderType)
+		}
+	}
+	if n := len(params.Owners); n > 0 {
+		where = append(where, "a.owner_code IN ("+placeholders(n)+")")
+		for _, owner := range params.Owners {
+			args = append(args, owner)
+		}
+	}
+
+	if search := strings.TrimSpace(params.Search); search != "" {
+		// EXISTS menjaga satu baris per header di #base.
+		where = append(where, `(
+			a.outbound_no LIKE ?
+			OR a.shipment_id LIKE ?
+			OR a.customer_code LIKE ?
+			OR EXISTS (
+				SELECT 1
+				FROM customers c
+				WHERE c.customer_code = a.customer_code
+				  AND c.customer_name LIKE ?
+			)
+			OR EXISTS (
+				SELECT 1
+				FROM order_details ods
+				WHERE ods.outbound_id = a.id
+				  AND ods.order_no LIKE ?
+			)
+		)`)
+		like := "%" + search + "%"
+		args = append(args, like, like, like, like, like)
+	}
+
+	if searchItem := strings.TrimSpace(params.SearchItem); searchItem != "" {
+		where = append(where, `EXISTS (
+			SELECT 1
+			FROM outbound_details od_s
+			INNER JOIN products p_s ON p_s.id = od_s.item_id
+			WHERE od_s.outbound_id = a.id
+			  AND (
+				od_s.item_code LIKE ?
+				OR od_s.barcode LIKE ?
+				OR p_s.item_name LIKE ?
+			  )
+		)`)
+		like := "%" + searchItem + "%"
 		args = append(args, like, like, like)
 	}
 
-	ownerWhere := ""
-	if len(params.Owners) > 0 {
-		placeholders := make([]string, len(params.Owners))
-		for i, s := range params.Owners {
-			placeholders[i] = "?"
-			args = append(args, s)
-		}
-		ownerWhere = "AND owner_code IN (" + strings.Join(placeholders, ", ") + ")"
-	}
-
-	// Item search (join + where) — sekarang cuma dipakai SEKALI di query final
-	itemJoin := ""
-	itemWhere := ""
-	if params.SearchItem != "" {
-		itemJoin = `
-        INNER JOIN outbound_details od_s ON a.id = od_s.outbound_id
-        INNER JOIN products p_s ON od_s.item_id = p_s.id`
-		itemWhere = "AND (od_s.item_code LIKE ? OR od_s.barcode LIKE ? OR p_s.item_name LIKE ?)"
-		like := "%" + params.SearchItem + "%"
-		args = append(args, like, like, like)
-	}
-
-	// Outer search (customer_name, order_no)
-	outerSearch := ""
-	if params.Search != "" {
-		outerSearch = "OR cs.customer_name LIKE ? OR ord.order_no LIKE ? OR cs.customer_code LIKE ?"
-		like := "%" + params.Search + "%"
-		args = append(args, like, like, like)
-	}
-
+	// Jalankan seluruh batch dalam satu pemanggilan Raw agar #base
+	// dibuat, digunakan, dan dihapus pada koneksi SQL Server yang sama.
 	query := `
-    WITH base AS (
-        SELECT id, outbound_no, shipment_id, status, owner_code,
-               outbound_date, order_type, customer_code, deliv_to,
-               qty_koli, [source], shipping_provider
-        FROM outbound_headers
-        WHERE deleted_at IS NULL
-          AND outbound_date >= ` + startDate + `
-          AND outbound_date <= ` + endDate + `
-          ` + statusWhere + `
-          ` + orderTypeWhere + `
-          ` + baseSearch + `
-		  ` + ownerWhere + `
+	SET NOCOUNT ON;
+	DROP TABLE IF EXISTS #base;
+
+	SELECT
+		a.id,
+		a.outbound_no,
+		a.shipment_id,
+		a.status,
+		a.owner_code,
+		a.outbound_date,
+		a.order_type,
+		a.customer_code,
+		a.deliv_to,
+		a.qty_koli,
+		a.[source],
+		a.shipping_provider
+	INTO #base
+	FROM outbound_headers a
+	WHERE ` + strings.Join(where, "\n\t  AND ") + `
+	OPTION (RECOMPILE);
+
+	CREATE UNIQUE CLUSTERED INDEX IX_base_id ON #base (id);
+
+	;WITH od AS (
+		SELECT
+			d.outbound_id,
+			COUNT(*) AS total_item,
+			SUM(p.cbm) AS total_cbm,
+			SUM(d.quantity) AS qty_req
+		FROM #base b
+		INNER JOIN outbound_details d ON d.outbound_id = b.id
+		INNER JOIN products p ON p.id = d.item_id
+		GROUP BY d.outbound_id
 	),
-    od AS (
-        SELECT od.outbound_id,
-            COUNT(od.outbound_id)  AS total_item,
-            SUM(p.cbm)             AS total_cbm,
-            SUM(od.quantity)       AS qty_req
-        FROM outbound_details od
-        INNER JOIN products AS p ON od.item_id = p.id
-        WHERE od.outbound_id IN (SELECT id FROM base)
-        GROUP BY od.outbound_id
-    ),
-    ps AS (
-        SELECT outbound_id,
-            COUNT(item_id)   AS total_item,
-            SUM(qty_display) AS qty_plan
-        FROM outbound_pickings
-        WHERE outbound_id IN (SELECT id FROM base)
-        GROUP BY outbound_id
-    ),
-    obc AS (
-        SELECT a.outbound_id,
-            a.quantity / c.conversion_rate AS qty_display
-        FROM outbound_barcodes a
-        INNER JOIN outbound_details b ON a.outbound_detail_id = b.id
-        INNER JOIN uom_conversions c  ON a.item_code = c.item_code AND b.uom = c.from_uom
-        WHERE a.outbound_id IN (SELECT id FROM base)
-    ),
-    kd AS (
-        SELECT outbound_id, SUM(qty_display) AS qty_pack
-        FROM obc
-        GROUP BY outbound_id
-    ),
-    ord AS (
-        SELECT a.outbound_id,
-            STRING_AGG(a.order_no, ', ') AS order_no,
-			STRING_AGG(b.status, ', ') AS status			
-        FROM order_details a
-		INNER JOIN order_headers b ON a.order_id = b.id
-        WHERE a.outbound_id IN (SELECT id FROM base)
-        GROUP BY a.outbound_id
-    )
-    SELECT
-        a.id,
-        a.outbound_no,
-        a.shipment_id,
-        a.status,
-        a.owner_code,
-        a.outbound_date,
-        a.order_type,
-        ord.order_no,
-		ord.status as delivery_status,
-        a.customer_code,
-        od.total_item,
-        od.qty_req,
-        COALESCE(ps.qty_plan, 0) AS qty_plan,
-        COALESCE(kd.qty_pack, 0) AS qty_pack,
-        cs.customer_name,
-        a.deliv_to,
-        cd.customer_name AS deliv_to_name,
-        cd.cust_addr1    AS deliv_address,
-        cd.cust_city     AS deliv_city,
-        a.qty_koli,
-        od.total_cbm,
-        a.[source],
-      	ipc.require_picking_scan,
+	ps AS (
+		SELECT
+			p.outbound_id,
+			SUM(p.qty_display) AS qty_plan
+		FROM #base b
+		INNER JOIN outbound_pickings p ON p.outbound_id = b.id
+		GROUP BY p.outbound_id
+	),
+	kd AS (
+		SELECT
+			bc.outbound_id,
+			SUM(bc.quantity / NULLIF(uc.conversion_rate, 0)) AS qty_pack
+		FROM #base b
+		INNER JOIN outbound_barcodes bc ON bc.outbound_id = b.id
+		INNER JOIN outbound_details d ON d.id = bc.outbound_detail_id
+		INNER JOIN uom_conversions uc
+			ON uc.item_code = bc.item_code
+			AND uc.from_uom = d.uom
+		GROUP BY bc.outbound_id
+	),
+	ord AS (
+		SELECT
+			d.outbound_id,
+			STRING_AGG(d.order_no, ', ') AS order_no,
+			STRING_AGG(h.status, ', ') AS status
+		FROM #base b
+		INNER JOIN order_details d ON d.outbound_id = b.id
+		INNER JOIN order_headers h ON h.id = d.order_id
+		GROUP BY d.outbound_id
+	)
+	SELECT
+		a.id,
+		a.outbound_no,
+		a.shipment_id,
+		a.status,
+		a.owner_code,
+		a.outbound_date,
+		a.order_type,
+		ord.order_no,
+		ord.status AS delivery_status,
+		a.customer_code,
+		od.total_item,
+		od.qty_req,
+		COALESCE(ps.qty_plan, 0) AS qty_plan,
+		COALESCE(kd.qty_pack, 0) AS qty_pack,
+		cs.customer_name,
+		a.deliv_to,
+		cd.customer_name AS deliv_to_name,
+		cd.cust_addr1 AS deliv_address,
+		cd.cust_city AS deliv_city,
+		a.qty_koli,
+		od.total_cbm,
+		a.[source],
+		ipc.require_picking_scan,
 		ipc.require_packing_scan,
 		a.shipping_provider
-    FROM base a
-    LEFT JOIN od  ON a.id = od.outbound_id
-    LEFT JOIN ps  ON a.id = ps.outbound_id
-    LEFT JOIN kd  ON a.id = kd.outbound_id
-    LEFT JOIN customers cs ON a.customer_code = cs.customer_code
-    LEFT JOIN customers cd ON a.deliv_to = cd.customer_code
-    LEFT JOIN ord ON a.id = ord.outbound_id
-	LEFT JOIN inventory_policies ipc ON a.owner_code = ipc.owner_code
-    ` + itemJoin + `
-    WHERE (1=1 ` + outerSearch + `)
-    ` + itemWhere + `
-    ORDER BY a.id DESC`
+	FROM #base a
+	LEFT JOIN od ON od.outbound_id = a.id
+	LEFT JOIN ps ON ps.outbound_id = a.id
+	LEFT JOIN kd ON kd.outbound_id = a.id
+	LEFT JOIN ord ON ord.outbound_id = a.id
+	LEFT JOIN customers cs ON cs.customer_code = a.customer_code
+	LEFT JOIN customers cd ON cd.customer_code = a.deliv_to
+	LEFT JOIN inventory_policies ipc ON ipc.owner_code = a.owner_code
+	ORDER BY a.id DESC
+	OPTION (RECOMPILE);
 
-	fmt.Println("Outbound List Executed")
-	if err := r.db.Debug().Raw(query, args...).Scan(&outboundList).Error; err != nil {
+	DROP TABLE IF EXISTS #base;
+	`
+
+	if err := r.db.Raw(query, args...).Scan(&outboundList).Error; err != nil {
 		return nil, err
 	}
-
 	return outboundList, nil
 }
+
+// func (r *OutboundRepository) GetOutboundListWithFilter(params OutboundFilterParams) ([]OutboundList, error) {
+// 	var outboundList []OutboundList
+// 	var args []interface{}
+
+// 	// Date range
+// 	startDate := "DATEADD(day, -7, CAST(GETDATE() AS DATE))"
+// 	endDate := "CAST(GETDATE() AS DATE)"
+// 	if params.StartDate != "" {
+// 		startDate = "?"
+// 		args = append(args, params.StartDate)
+// 	}
+// 	if params.EndDate != "" {
+// 		endDate = "?"
+// 		args = append(args, params.EndDate)
+// 	}
+
+// 	// Status filter
+// 	statusWhere := ""
+// 	if len(params.Statuses) > 0 {
+// 		placeholders := make([]string, len(params.Statuses))
+// 		for i, s := range params.Statuses {
+// 			placeholders[i] = "?"
+// 			args = append(args, s)
+// 		}
+// 		statusWhere = "AND status IN (" + strings.Join(placeholders, ", ") + ")"
+// 	}
+
+// 	// Order Type filter
+// 	orderTypeWhere := ""
+// 	if len(params.OrderTypes) > 0 {
+// 		placeholders := make([]string, len(params.OrderTypes))
+// 		for i, s := range params.OrderTypes {
+// 			placeholders[i] = "?"
+// 			args = append(args, s)
+// 		}
+// 		orderTypeWhere = "AND order_type IN (" + strings.Join(placeholders, ", ") + ")"
+// 	}
+
+// 	// Header search (HARUS di-append sebelum ownerWhere, karena di teks SQL
+// 	// baseSearch muncul duluan baru ownerWhere)
+// 	baseSearch := ""
+// 	if params.Search != "" {
+// 		baseSearch = "AND (outbound_no LIKE ? OR shipment_id LIKE ? OR customer_code LIKE ?)"
+// 		like := "%" + params.Search + "%"
+// 		args = append(args, like, like, like)
+// 	}
+
+// 	ownerWhere := ""
+// 	if len(params.Owners) > 0 {
+// 		placeholders := make([]string, len(params.Owners))
+// 		for i, s := range params.Owners {
+// 			placeholders[i] = "?"
+// 			args = append(args, s)
+// 		}
+// 		ownerWhere = "AND owner_code IN (" + strings.Join(placeholders, ", ") + ")"
+// 	}
+
+// 	// Item search (join + where) — sekarang cuma dipakai SEKALI di query final
+// 	itemJoin := ""
+// 	itemWhere := ""
+// 	if params.SearchItem != "" {
+// 		itemJoin = `
+//         INNER JOIN outbound_details od_s ON a.id = od_s.outbound_id
+//         INNER JOIN products p_s ON od_s.item_id = p_s.id`
+// 		itemWhere = "AND (od_s.item_code LIKE ? OR od_s.barcode LIKE ? OR p_s.item_name LIKE ?)"
+// 		like := "%" + params.SearchItem + "%"
+// 		args = append(args, like, like, like)
+// 	}
+
+// 	// Outer search (customer_name, order_no)
+// 	outerSearch := ""
+// 	if params.Search != "" {
+// 		outerSearch = "OR cs.customer_name LIKE ? OR ord.order_no LIKE ? OR cs.customer_code LIKE ?"
+// 		like := "%" + params.Search + "%"
+// 		args = append(args, like, like, like)
+// 	}
+
+// 	query := `
+//     WITH base AS (
+//         SELECT id, outbound_no, shipment_id, status, owner_code,
+//                outbound_date, order_type, customer_code, deliv_to,
+//                qty_koli, [source], shipping_provider
+//         FROM outbound_headers
+//         WHERE deleted_at IS NULL
+//           AND outbound_date >= ` + startDate + `
+//           AND outbound_date <= ` + endDate + `
+//           ` + statusWhere + `
+//           ` + orderTypeWhere + `
+//           ` + baseSearch + `
+// 		  ` + ownerWhere + `
+// 	),
+//     od AS (
+//         SELECT od.outbound_id,
+//             COUNT(od.outbound_id)  AS total_item,
+//             SUM(p.cbm)             AS total_cbm,
+//             SUM(od.quantity)       AS qty_req
+//         FROM outbound_details od
+//         INNER JOIN products AS p ON od.item_id = p.id
+//         WHERE od.outbound_id IN (SELECT id FROM base)
+//         GROUP BY od.outbound_id
+//     ),
+//     ps AS (
+//         SELECT outbound_id,
+//             COUNT(item_id)   AS total_item,
+//             SUM(qty_display) AS qty_plan
+//         FROM outbound_pickings
+//         WHERE outbound_id IN (SELECT id FROM base)
+//         GROUP BY outbound_id
+//     ),
+//     obc AS (
+//         SELECT a.outbound_id,
+//             a.quantity / c.conversion_rate AS qty_display
+//         FROM outbound_barcodes a
+//         INNER JOIN outbound_details b ON a.outbound_detail_id = b.id
+//         INNER JOIN uom_conversions c  ON a.item_code = c.item_code AND b.uom = c.from_uom
+//         WHERE a.outbound_id IN (SELECT id FROM base)
+//     ),
+//     kd AS (
+//         SELECT outbound_id, SUM(qty_display) AS qty_pack
+//         FROM obc
+//         GROUP BY outbound_id
+//     ),
+//     ord AS (
+//         SELECT a.outbound_id,
+//             STRING_AGG(a.order_no, ', ') AS order_no,
+// 			STRING_AGG(b.status, ', ') AS status
+//         FROM order_details a
+// 		INNER JOIN order_headers b ON a.order_id = b.id
+//         WHERE a.outbound_id IN (SELECT id FROM base)
+//         GROUP BY a.outbound_id
+//     )
+//     SELECT
+//         a.id,
+//         a.outbound_no,
+//         a.shipment_id,
+//         a.status,
+//         a.owner_code,
+//         a.outbound_date,
+//         a.order_type,
+//         ord.order_no,
+// 		ord.status as delivery_status,
+//         a.customer_code,
+//         od.total_item,
+//         od.qty_req,
+//         COALESCE(ps.qty_plan, 0) AS qty_plan,
+//         COALESCE(kd.qty_pack, 0) AS qty_pack,
+//         cs.customer_name,
+//         a.deliv_to,
+//         cd.customer_name AS deliv_to_name,
+//         cd.cust_addr1    AS deliv_address,
+//         cd.cust_city     AS deliv_city,
+//         a.qty_koli,
+//         od.total_cbm,
+//         a.[source],
+//       	ipc.require_picking_scan,
+// 		ipc.require_packing_scan,
+// 		a.shipping_provider
+//     FROM base a
+//     LEFT JOIN od  ON a.id = od.outbound_id
+//     LEFT JOIN ps  ON a.id = ps.outbound_id
+//     LEFT JOIN kd  ON a.id = kd.outbound_id
+//     LEFT JOIN customers cs ON a.customer_code = cs.customer_code
+//     LEFT JOIN customers cd ON a.deliv_to = cd.customer_code
+//     LEFT JOIN ord ON a.id = ord.outbound_id
+// 	LEFT JOIN inventory_policies ipc ON a.owner_code = ipc.owner_code
+//     ` + itemJoin + `
+//     WHERE (1=1 ` + outerSearch + `)
+//     ` + itemWhere + `
+//     ORDER BY a.id DESC`
+
+// 	fmt.Println("Outbound List Executed")
+// 	if err := r.db.Debug().Raw(query, args...).Scan(&outboundList).Error; err != nil {
+// 		return nil, err
+// 	}
+
+// 	return outboundList, nil
+// }
 
 // func (r *OutboundRepository) GetOutboundListWithFilter(params OutboundFilterParams) ([]OutboundList, error) {
 // 	var outboundList []OutboundList
